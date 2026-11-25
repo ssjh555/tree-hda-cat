@@ -178,6 +178,12 @@ GREETING = (
 
 # 猫咪头像路径（本地方形头像）
 CAT_AVATAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cat_avatar.png")
+# 猫咪头像 base64：侧边栏用 HTML 渲染，容器可百分百居中，不受 Streamlit 图片容器宽度影响
+try:
+    with open(CAT_AVATAR, "rb") as _cat_f:
+        CAT_AVATAR_B64 = base64.b64encode(_cat_f.read()).decode()
+except Exception:
+    CAT_AVATAR_B64 = ""
 # 首页全屏背景图路径（与聊天页配色统一的治愈系水彩渐变 + 猫咪剪影）
 COVER_BG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cover_bg.png")
 
@@ -218,6 +224,27 @@ SYSTEM_PROMPT = (
     "\n"
     "【学业/情感挫折】先共情，再温和提问引导发现「非黑即白」「灾难化」思维。"
 )
+
+
+def gentle_tasks_context():
+    """把用户写下的「温柔小任务」拼进系统提示词：让猫咪在聊天中能自然提及、轻轻鼓励
+
+    返回空串时（没有任务）不改变原有提示词，零开销。
+    """
+    _gts = st.session_state.get("gentle_tasks") or []
+    if not _gts:
+        return ""
+    _lines = "；".join(
+        f"[{t.get('tag', '今日')}·{t.get('day', '')}] {t.get('text', '')}"
+        for t in _gts[-8:]
+    )
+    return (
+        "\n\n【用户的温柔小任务清单】用户为自己写下了这些想做的事："
+        + _lines
+        + "。\n"
+        "使用方式：只在话题自然相关时轻轻提一句（比如问做到没有、夸一句「你写下的那件小事，今天要不要试试」），"
+        "不要生硬罗列、不要全部念一遍、不要变成任务检查或说教；用户没提及也可以完全不提。"
+    )
 
 # 情绪词到 emoji 的映射（用于消息气泡上的情绪标签）
 EMOTION_EMOJI = {
@@ -411,9 +438,42 @@ section[data-testid="stSidebar"], [data-testid="stSidebar"] {
     background-color: #FBF8F2 !important;
 }
 
-/* 侧边栏猫咪头像：略微左移 */
+/* 侧边栏猫咪头像：固定 200px + 水平居中，拖动侧边栏变宽变窄都居中不偏移 */
+.side-cat-wrap {
+    display: flex;
+    justify-content: center;   /* 横向居中 */
+    align-items: center;
+    width: 100%;
+    margin: 4px 0 10px 0;
+}
+.side-cat-avatar {
+    display: block;
+    width: 200px;
+    height: 200px;
+    max-width: 100%;           /* 侧边栏拖到极窄时不溢出 */
+    object-fit: contain;
+}
+
+/* 兜底：若回退到 st.image 渲染，也强制居中（Streamlit 新版容器为 stImageContainer） */
+section[data-testid="stSidebar"] [data-testid="stImageContainer"],
 section[data-testid="stSidebar"] [data-testid="stImage"] {
-    transform: translateX(15px);
+    display: flex !important;
+    justify-content: center !important;
+    align-items: center !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 auto !important;
+    transform: none !important;
+}
+section[data-testid="stSidebar"] [data-testid="stImageContainer"] img,
+section[data-testid="stSidebar"] [data-testid="stImage"] img {
+    display: block !important;
+    width: 200px !important;
+    max-width: 100% !important;
+    height: auto !important;
+    margin: 0 auto !important;
+    transform: none !important;
+    object-fit: contain !important;
 }
 
 /* ===== 侧边栏主题卡片 ===== */
@@ -476,6 +536,95 @@ section[data-testid="stSidebar"] [data-testid="stImage"] {
     color: #5A9168;
     letter-spacing: 1px;
     margin-bottom: 4px;
+}
+
+/* 温柔小任务清单：每条一个淡绿卡片，标签/日期小徽章 */
+.gt-item {
+    background: rgba(107, 175, 122, 0.08);
+    border-left: 2px solid #8FC79B;
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin: 2px 0;
+    font-size: 0.82rem;
+    color: #3E6B4A;
+    line-height: 1.6;
+    word-break: break-word;
+}
+.gt-item .gt-tag {
+    display: inline-block;
+    background: rgba(107, 175, 122, 0.18);
+    color: #4A7A55;
+    font-size: 0.66rem;
+    padding: 1px 8px;
+    border-radius: 999px;
+    margin-right: 6px;
+    font-weight: 600;
+}
+.gt-item .gt-day {
+    font-size: 0.64rem;
+    color: #8FA894;
+}
+/* 清单右侧删除按钮：小圆角，与条目同一行居中 */
+.st-key-gentle_task_list [data-testid="stButton"] > button {
+    min-height: 0 !important;
+    height: 30px !important;
+    padding: 0 6px !important;
+    font-size: 0.8rem !important;
+    line-height: 1 !important;
+    border-radius: 8px !important;
+}
+
+/* 右上角用户信息卡（含退出登录）：仅聊天页，再往下落、完全融进背景，不描边不留影 */
+.st-key-corner_user_box {
+    position: fixed !important;
+    top: 4.6rem !important;
+    right: 1rem !important;
+    left: auto !important;
+    width: auto !important;
+    max-width: 60vw !important;
+    z-index: 1000001 !important;
+}
+/* 卡片底色透明：容器、popover 外层、触发按钮一律不留白 */
+.st-key-corner_user_box,
+.st-key-corner_user_box > div,
+.st-key-corner_user_box [data-testid="stPopover"],
+.st-key-corner_user_box [data-testid="stPopover"] > div {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+.st-key-corner_user_box button {
+    border-radius: 999px !important;
+    background: transparent !important;
+    background-color: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 4px 8px !important;
+    font-size: 0.82rem !important;
+    font-weight: 600 !important;
+    color: rgba(122, 106, 138, 0.85) !important;
+    text-shadow: none !important;
+    width: auto !important;
+    min-height: 0 !important;
+    line-height: 1.4 !important;
+}
+/* 悬停 / 按下 / 聚焦也不出现白色药丸底 */
+.st-key-corner_user_box button:hover,
+.st-key-corner_user_box button:active,
+.st-key-corner_user_box button:focus,
+.st-key-corner_user_box button:focus-visible,
+.st-key-corner_user_box button:focus:not(:active) {
+    background: transparent !important;
+    background-color: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    outline: none !important;
+    color: rgba(100, 86, 116, 0.95) !important;
+}
+
+/* 聊天输入框整体下移一点点：默认底部留白偏多，页面显得空，收窄底部内边距更贴底 */
+[data-testid="stBottomBlockContainer"] {
+    padding-bottom: 0.25rem !important;
 }
 
 /* 聊天气泡：统一圆角与阴影，去掉 Streamlit 默认边框（消除气泡上方横线） */
@@ -693,6 +842,24 @@ section[data-testid="stSidebar"] [data-testid="stImage"] {
     z-index: 1;
 }
 
+/* 登录面板：登录栏 + 游客入口合并成一张玻璃卡片，浮在背景图上，不再单独空出一行 */
+.st-key-login_panel {
+    background: rgba(255, 255, 255, 0.78);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(214, 200, 230, 0.75);
+    border-radius: 20px;
+    padding: 10px 14px;
+    box-shadow: 0 12px 32px rgba(108, 91, 123, 0.14);
+    margin-top: 6px;
+}
+/* 卡片内的展开栏去掉自带白底和外框，避免出现"卡片套卡片" */
+.st-key-login_panel [data-testid="stExpander"] {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
 /* ==================== 情绪快捷按钮样式 ==================== */
 /* 主内容区快捷按钮：药丸标签风格，柔和淡紫底色 */
 .stMainBlockContainer [data-testid="stButton"] > button,
@@ -790,9 +957,14 @@ section[data-testid="stSidebar"] [data-testid="stButton"] > button {
 # 切换逻辑：侧边栏 st.toggle 控制，开启时注入本样式块覆盖浅色主题
 _DARK_MODE_CSS = """
 <style>
-/* 深夜模式：深紫夜空渐变背景 + 极淡纸纹 */
+/* 深夜模式：深紫夜空渐变背景 + 极淡纸纹 + 几点星子 */
 .stApp, [data-testid="stMain"], [data-testid="stAppViewContainer"] {
     background:
+        radial-gradient(1.6px 1.6px at 14% 16%, rgba(255,255,255,0.65), transparent 100%),
+        radial-gradient(1.2px 1.2px at 32% 8%, rgba(255,255,255,0.45), transparent 100%),
+        radial-gradient(1.4px 1.4px at 68% 12%, rgba(255,255,255,0.55), transparent 100%),
+        radial-gradient(1.1px 1.1px at 84% 22%, rgba(255,255,255,0.40), transparent 100%),
+        radial-gradient(1.3px 1.3px at 52% 4%, rgba(255,255,255,0.50), transparent 100%),
         repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(255,255,255,0.012) 3px, rgba(255,255,255,0.012) 4px),
         linear-gradient(135deg, #1A1626 0%, #232038 100%) !important;
     color: #D8D0E8 !important;
@@ -881,23 +1053,288 @@ section[data-testid="stSidebar"] label {
 .stMainBlockContainer label, [data-testid="stAppViewBlockContainer"] label {
     color: #B8B0C8 !important;
 }
-/* expander 深色（主入口：深暖底色） */
+/* expander 深色：与夜空同色系（深紫），不再是白卡 */
 [data-testid="stExpander"] {
-    background: linear-gradient(135deg, #4A3830, #55403A) !important;
-    border: none !important;
-    color: #E8D0B8 !important;
-    box-shadow: 0 4px 14px rgba(0,0,0,0.25) !important;
+    background: linear-gradient(135deg, #272338, #2E2A42) !important;
+    border: 1px solid #3A3452 !important;
+    color: #D8C8E0 !important;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.28) !important;
 }
 [data-testid="stExpander"] summary {
-    color: #E8C8A8 !important;
+    color: #C8B8D8 !important;
 }
 [data-testid="stExpander"] summary svg {
-    color: #E8C8A8 !important;
+    color: #B89BC8 !important;
 }
 /* Streamlit 内置提示框（warning/info/success）深色 */
 [data-testid="stAlert"] {
     background-color: #2E2A42 !important;
     color: #C8C0D8 !important;
+}
+
+/* ==================== 深夜模式补全（对比度与统一性） ==================== */
+/* 猫咪气泡：浅色主题的"白底"规则更具体，夜里必须用同权重的选择器盖回来 */
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAvatar"]),
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) {
+    background-color: #2A2640 !important;
+    color: #D8D0E8 !important;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.28) !important;
+}
+/* 气泡内文字统一浅色，避免深底深字 */
+[data-testid="stChatMessage"] p,
+[data-testid="stChatMessage"] span,
+[data-testid="stChatMessage"] strong,
+[data-testid="stChatMessage"] li,
+[data-testid="stChatMessage"] a,
+[data-testid="stChatMessage"] code {
+    color: #D8D0E8 !important;
+}
+/* 输入框：连内部 BaseWeb 容器一起改，避免深色外框里露出白色内胆 */
+[data-testid="stChatInput"],
+[data-testid="stChatInput"] > div,
+[data-testid="stChatInput"] [data-baseweb="textarea"],
+[data-testid="stChatInput"] [data-baseweb="base-input"],
+[data-testid="stChatInput"] textarea,
+[data-testid="stChatInputContainer"],
+[data-testid="stChatInput"] [data-testid="stChatInputContainer"] {
+    background-color: #2A2640 !important;
+    border-color: #4A4060 !important;
+    color: #E4DCF2 !important;
+}
+[data-testid="stChatInput"] textarea::placeholder { color: #8A80A0 !important; }
+/* 输入框内的发送箭头 / 停止 / 麦克风按钮：一起深色，不留白圆点 */
+[data-testid="stChatInput"] button,
+[data-testid="stChatInputSubmitButton"],
+[data-testid="stChatInputStopButton"] {
+    background: transparent !important;
+    background-color: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    color: #D8D0E8 !important;
+}
+[data-testid="stChatInput"] button:hover,
+[data-testid="stChatInputSubmitButton"]:hover {
+    background: rgba(255, 255, 255, 0.08) !important;
+    color: #F0E8FA !important;
+}
+[data-testid="stChatInput"] svg {
+    color: #D8D0E8 !important;
+    fill: currentColor !important;
+}
+/* 底部输入栏：夜里整条改成不透明夜空底，别再透出浅色 */
+[data-testid="stBottom"],
+[data-testid="stBottomBlockContainer"],
+[data-testid="stChatInputContainer"] {
+    background: #16121F !important;
+    background-color: #16121F !important;
+    border-top: 1px solid rgba(255, 255, 255, 0.06) !important;
+}
+/* 侧边栏输入框 / 下拉框（温柔小任务表单）深色 */
+section[data-testid="stSidebar"] input,
+section[data-testid="stSidebar"] textarea,
+section[data-testid="stSidebar"] [data-baseweb="input"],
+section[data-testid="stSidebar"] [data-baseweb="select"] > div {
+    background-color: #2A2640 !important;
+    color: #D8D0E8 !important;
+    border-color: #4A4060 !important;
+}
+/* 侧边栏按钮（清空对话 / 任务删除 / 表单提交）深色，不再闪白 */
+section[data-testid="stSidebar"] [data-testid="stButton"] > button,
+section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] > button {
+    background-color: rgba(255, 255, 255, 0.06) !important;
+    color: #C8C0D8 !important;
+    border: 1px solid #4A4060 !important;
+    box-shadow: none !important;
+}
+section[data-testid="stSidebar"] [data-testid="stButton"] > button:hover,
+section[data-testid="stSidebar"] [data-testid="stFormSubmitButton"] > button:hover {
+    background-color: rgba(255, 255, 255, 0.12) !important;
+    border-color: #6A5A80 !important;
+    color: #E0D8F0 !important;
+}
+/* 右上角用户卡：夜里同样透明融合，只留很淡的浅色文字 */
+.st-key-corner_user_box [data-testid="stPopover"] > button {
+    background: transparent !important;
+    border: none !important;
+    color: rgba(206, 196, 224, 0.8) !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+}
+/* 用户信息弹层 */
+[data-testid="stPopoverBody"],
+[data-testid="stPopoverBody"] > div {
+    background-color: #2A2640 !important;
+    color: #D8D0E8 !important;
+}
+/* 温柔小任务条目：淡绿块调暗，夜里不发光 */
+.gt-item {
+    background: rgba(107, 175, 122, 0.10) !important;
+    border-left-color: #5E8F6B !important;
+    color: #B8D0C0 !important;
+}
+.gt-item .gt-tag {
+    background: rgba(107, 175, 122, 0.22) !important;
+    color: #90C0A0 !important;
+}
+.gt-item .gt-day { color: #8A9C90 !important; }
+/* 侧边栏说明文字统一柔和灰紫 */
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"],
+section[data-testid="stSidebar"] small {
+    color: #9A90B0 !important;
+}
+/* 分隔线淡到几乎融进夜色 */
+section[data-testid="stSidebar"] hr,
+[data-testid="stMain"] hr {
+    border-color: rgba(255, 255, 255, 0.10) !important;
+}
+/* 麦克风按钮：夜里压低一点亮度，别刺眼 */
+[data-testid="stChatInput"] .vmbtn {
+    filter: brightness(0.86) saturate(0.9);
+}
+/* 侧边栏猫咪语录/头像区：加一点月晕，夜里更有氛围 */
+section[data-testid="stSidebar"] .side-cat-wrap {
+    filter: drop-shadow(0 0 18px rgba(180, 160, 230, 0.18));
+}
+/* ========== 夜间全站覆盖：登录页 / 破冰页 / 聊天页 / 弹窗 / 表单，统一深紫夜空 ========== */
+/* 顶部工具栏与侧边栏折叠按钮：不留浅色块 */
+[data-testid="stHeader"], [data-testid="stToolbar"] { background: transparent !important; }
+[data-testid="stDecoration"] { display: none !important; }
+[data-testid="stSidebarCollapseButton"] button,
+[data-testid="stSidebarCollapsedControl"] button {
+    background: transparent !important;
+    color: #C8C0D8 !important;
+    border: none !important;
+}
+/* 所有输入类组件：主区、弹窗、表单统一深紫内胆 */
+[data-testid="stTextInput"] input,
+[data-testid="stNumberInput"] input,
+[data-testid="stTextArea"] textarea,
+[data-testid="stSelectbox"] [data-baseweb="select"] > div,
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {
+    background-color: #241F36 !important;
+    color: #D8D0E8 !important;
+    border-color: #3E3556 !important;
+}
+[data-testid="stTextInput"] input::placeholder,
+[data-testid="stNumberInput"] input::placeholder,
+[data-testid="stTextArea"] textarea::placeholder { color: #7A6F92 !important; }
+/* 下拉浮层 */
+[data-baseweb="popover"] [role="listbox"],
+[data-baseweb="menu"] { background-color: #241F36 !important; }
+[role="option"], [data-baseweb="popover"] li { color: #D8D0E8 !important; }
+/* 单选 / 多选：破冰测试选项 */
+[data-testid="stRadio"] label, [data-testid="stCheckbox"] label,
+[data-testid="stRadio"] p, [data-testid="stCheckbox"] p { color: #C8C0D8 !important; }
+[data-testid="stRadio"] [data-baseweb="radio"] > div:first-child,
+[data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child {
+    background-color: #2A2640 !important;
+    border-color: #4A4060 !important;
+}
+/* 破冰测试进度条 */
+[data-testid="stProgress"] > div { background-color: #2A2640 !important; }
+[data-testid="stProgress"] > div > div { background-color: #9B6FAE !important; }
+/* 表单容器：深色细框 */
+[data-testid="stForm"] {
+    background: transparent !important;
+    border: 1px solid #3A3452 !important;
+}
+/* 弹窗（验证码短信 / 危机联系方式）：夜色卡片 */
+div[role="dialog"], [data-testid="stDialog"] {
+    background-color: #201B30 !important;
+    border: 1px solid #3E3556 !important;
+    color: #D8D0E8 !important;
+}
+[data-testid="stDialog"] h1, [data-testid="stDialog"] h2, [data-testid="stDialog"] h3,
+[data-testid="stDialog"] p, [data-testid="stDialog"] span,
+[data-testid="stDialog"] label { color: #D8D0E8 !important; }
+/* 链接 / 代码块 / 指标卡 / 提示气泡 */
+[data-testid="stMarkdownContainer"] a,
+section[data-testid="stSidebar"] a { color: #B89BC8 !important; }
+[data-testid="stCode"], [data-testid="stCodeBlock"] { background-color: #1B1728 !important; }
+[data-testid="stMetricValue"] { color: #D8D0E8 !important; }
+[data-testid="stMetricLabel"] { color: #9A90B0 !important; }
+[data-testid="stToast"] { background-color: #241F36 !important; color: #D8D0E8 !important; }
+/* 滚动条：夜色细条 */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: #16121F; }
+::-webkit-scrollbar-thumb { background: #3A3452; border-radius: 4px; }
+/* 聊天页两侧装饰 emoji：夜里压暗 */
+.chat-deco { opacity: 0.15 !important; }
+/* 登录封面：全屏背景图压成夜色，文字转浅紫 */
+.cover-avatar { filter: brightness(0.4) saturate(0.65) !important; }
+.cover-avatar-wrap::after { background: rgba(22, 18, 34, 0.62) !important; }
+.cover-title {
+    background: none !important;
+    -webkit-text-fill-color: #E8DCF5 !important;
+    color: #E8DCF5 !important;
+}
+.cover-subtitle { color: #CFC4E2 !important; }
+.cover-desc { color: #A898C0 !important; }
+.cover-safe-tag { color: #8FB39C !important; }
+.cover-feature {
+    background: rgba(255, 255, 255, 0.06) !important;
+    border: 1px solid #3E3556 !important;
+    color: #CFC4E2 !important;
+}
+.cover-quote { color: #9A90B0 !important; }
+.cover-hairline { border-top-color: #3A3452 !important; }
+.cover-divider .line { background: linear-gradient(to right, transparent, #3A3452) !important; }
+.cover-divider .line:last-child { background: linear-gradient(to left, transparent, #3A3452) !important; }
+.cover-cat-bubble {
+    background: rgba(42, 38, 64, 0.85) !important;
+    border: 1px solid #3E3556 !important;
+    color: #D8D0E8 !important;
+    box-shadow: none !important;
+}
+.cover-cat-bubble::after {
+    background: rgba(42, 38, 64, 0.85) !important;
+    border-color: #3E3556 !important;
+}
+/* 登录玻璃卡：夜色玻璃，不再是白卡 */
+.st-key-login_panel {
+    background: rgba(30, 26, 46, 0.88) !important;
+    border: 1px solid #3A3452 !important;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42) !important;
+}
+.st-key-login_panel [data-testid="stExpander"] {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+.st-key-login_panel p,
+.st-key-login_panel span,
+.st-key-login_panel label { color: #CFC4E2 !important; }
+/* ========== 聊天消息气泡：夜里强制深色（用更高权重盖住浅色主题的白色气泡） ========== */
+/* 浅色主题里 "非用户消息=白底" 那条更具体，这里给每条规则都加上 .stMainBlockContainer 前缀提权重 */
+.stMainBlockContainer [data-testid="stChatMessage"],
+.stMainBlockContainer [data-testid="stChatMessage"]:not(:has([data-testid="stChatMessageAvatarUser"])),
+.stMainBlockContainer [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAvatar"]),
+.stMainBlockContainer [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) {
+    background-color: #2A2640 !important;
+    background-image: none !important;
+    border: 1px solid #3A3452 !important;
+    border-radius: 15px !important;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25) !important;
+    color: #D8D0E8 !important;
+}
+/* 自己的气泡：深蓝紫，和猫咪的深紫卡区分开 */
+.stMainBlockContainer [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+    background-color: #2E3A50 !important;
+    border-color: #3D4A64 !important;
+}
+/* 气泡内层容器透明，避免里面再铺一层白 */
+.stMainBlockContainer [data-testid="stChatMessage"] > div,
+.stMainBlockContainer [data-testid="stChatMessageContent"] {
+    background: transparent !important;
+    color: #D8D0E8 !important;
+}
+.stMainBlockContainer [data-testid="stChatMessage"] p,
+.stMainBlockContainer [data-testid="stChatMessage"] span,
+.stMainBlockContainer [data-testid="stChatMessage"] strong,
+.stMainBlockContainer [data-testid="stChatMessage"] li,
+.stMainBlockContainer [data-testid="stChatMessage"] a,
+.stMainBlockContainer [data-testid="stChatMessage"] code {
+    color: #D8D0E8 !important;
 }
 </style>
 """
@@ -919,6 +1356,13 @@ if "voice_input_text" not in st.session_state:
     st.session_state.voice_input_text = "" # 语音识别出的文字（待发送）
 if "voice_spoken_idx" not in st.session_state:
     st.session_state.voice_spoken_idx = -1 # 已播报的最新消息索引（防重复朗读）
+if "dark_mode" not in st.session_state:
+    # 深夜自动进入护眼模式：22:00–06:00 默认打开（用户手动关掉后本次会话保持关闭）
+    _now_hour = datetime.now().hour
+    st.session_state.dark_mode = _now_hour >= 22 or _now_hour < 6
+if "gentle_tasks" not in st.session_state:
+    # 温柔小任务清单：用户自己写下的"想为自己做的小事"，带标签/日期，可增可删
+    st.session_state.gentle_tasks = []
 if "captcha_ans" not in st.session_state:
     st.session_state.captcha_ans = None   # 当前验证码正确答案
 if "captcha_verified" not in st.session_state:
@@ -935,6 +1379,12 @@ if "test_q_idx" not in st.session_state:
     st.session_state.test_q_idx = None     # 破冰测试随机抽中的题号列表（5题）
 if "test_answered" not in st.session_state:
     st.session_state.test_answered = False # 破冰测试是否已提交答案
+
+# ==================== 深夜模式样式注入（全局，放在页面分支之前） ====================
+# 只在侧边栏注入时，登录页/破冰页在夜里仍是亮背景；这里改为初始化后统一注入，
+# 登录封面、破冰测试页、聊天页的背景与组件一起变成夜色
+if st.session_state.get("dark_mode"):
+    st.markdown(_DARK_MODE_CSS, unsafe_allow_html=True)
 
 # ==================== 管理员端视图：辅导员监控后台（密码保护） ====================
 # 仅当 is_admin 为 True 时进入；密码验证在主界面右上角的 popover 登录入口完成
@@ -1095,6 +1545,11 @@ def voice_component():
     const doc = window.parent.document;
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
+    // ====== 语音按钮位置 ======
+    // 'left'  : 聊天输入框内部、发送箭头左侧（默认，与输入框同一行）
+    // 'right' : 聊天输入框内部、发送箭头右侧
+    const VM_PLACE = 'left';
+
     // ====== 状态 ======
     let mode = 'idle';         // idle | listening | hold | recording
     let rec = null;            // 语音转文字 SR
@@ -1117,7 +1572,7 @@ def voice_component():
         var s = doc.createElement('style');
         s.id = 'vm-btn-style';
         s.textContent = ''
-            + '[data-testid="stChatInput"] .vmbtn{border:none!important;cursor:pointer!important;flex-shrink:0!important;display:flex!important;align-items:center!important;justify-content:center!important;align-self:flex-end!important;margin-bottom:3px!important;margin-right:2px!important;user-select:none!important;-webkit-user-select:none!important;transition:all 0.25s ease!important;line-height:1!important;touch-action:none!important;padding:0!important;}'
+            + '[data-testid="stChatInput"] .vmbtn{border:none!important;cursor:pointer!important;flex-shrink:0!important;flex:0 0 auto!important;display:flex!important;align-items:center!important;justify-content:center!important;align-self:center!important;margin:0 6px 0 0!important;user-select:none!important;-webkit-user-select:none!important;transition:all 0.25s ease!important;line-height:1!important;touch-action:none!important;padding:0!important;}'
             + '[data-testid="stChatInput"] .vmbtn-idle{background:rgba(139,122,174,0.10)!important;border:1.5px solid rgba(139,122,174,0.22)!important;border-radius:50%!important;width:32px!important;height:32px!important;font-size:0.9rem!important;box-shadow:0 1px 4px rgba(139,122,174,0.08)!important;opacity:1!important;color:inherit!important;}'
             + '[data-testid="stChatInput"] .vmbtn-idle:hover{background:rgba(139,122,174,0.20)!important;transform:scale(1.1)!important;box-shadow:0 3px 10px rgba(139,122,174,0.20)!important;}'
             + '[data-testid="stChatInput"] .vmbtn-on{background:rgba(200,80,72,0.12)!important;border:1.5px solid rgba(200,80,72,0.38)!important;border-radius:50%!important;width:32px!important;height:32px!important;font-size:0.9rem!important;animation:vmbtnPulse 1.5s ease-in-out infinite!important;opacity:1!important;color:inherit!important;}'
@@ -1453,10 +1908,24 @@ def voice_component():
             }
         }, {passive: false});
         btn.addEventListener('contextmenu', function(e){ e.preventDefault(); });
-        // 插入到发送按钮前面
-        const sendBtn = inputBar.querySelector('button[kind="primary"]');
-        if (sendBtn && sendBtn.parentElement) {
-            sendBtn.parentElement.insertBefore(btn, sendBtn);
+        // 定位发送箭头按钮：优先用 Streamlit 1.6x 的稳定 testid，再逐级降级兼容旧版
+        const sendBtn = inputBar.querySelector('[data-testid="stChatInputSubmitButton"]')
+                     || inputBar.querySelector('[data-testid="stChatInputStopButton"]')
+                     || inputBar.querySelector('button[kind="primary"]')
+                     || Array.from(inputBar.querySelectorAll('button')).pop()
+                     || null;
+        const btnRow = (sendBtn && sendBtn.parentElement)
+            ? sendBtn.parentElement
+            : (inputBar.querySelector('[data-testid="stChatInputTextArea"]') || {}).parentElement;
+        if (btnRow) {
+            // 放进发送按钮所在的按钮行（就是聊天框右侧那一组），保证与输入框同一行、不溢出框外
+            if (VM_PLACE === 'right' && sendBtn && sendBtn.parentElement === btnRow) {
+                btnRow.insertBefore(btn, sendBtn.nextSibling);   // 箭头右侧
+            } else if (sendBtn && sendBtn.parentElement === btnRow) {
+                btnRow.insertBefore(btn, sendBtn);               // 箭头左侧
+            } else {
+                btnRow.appendChild(btn);
+            }
         } else {
             inputBar.appendChild(btn);
         }
@@ -1718,65 +2187,70 @@ if not st.session_state.logged_in:
  # 手机号 + 验证码无痕登录表单（收缩进"用户登录"展开栏，点开才显示）
     _, form_col, _ = st.columns([1, 1.2, 1])
     with form_col:
-        with st.expander("🔐 用户登录", expanded=False):
+        with st.container(key="login_panel"):
+            with st.expander("🔐 用户登录", expanded=False):
+                st.markdown(
+                    '<p style="text-align:center;color:#8E7CA8;font-size:0.85rem;margin:0.3rem 0 0.8rem 0;">'
+                    '为了保护你的绝对隐私，请使用手机号无痕登录。</p>',
+                    unsafe_allow_html=True,
+                )
+                login_phone = st.text_input("📱 请输入手机号", key="login_phone", placeholder="11位手机号", max_chars=11)
+                # 获取验证码：校验手机号 → 生成6位随机数字 → 通过短信宝发送 → 弹出对话框输入
+                if st.button("📬 获取验证码", key="get_captcha_btn", use_container_width=True):
+                    _phone = login_phone.strip()
+                    if not (_phone.isdigit() and len(_phone) == 11):
+                        st.error("请先输入正确的11位手机号哦")
+                    else:
+                        _code = "".join(random.choices("0123456789", k=6))   # 6位随机数字验证码
+                        _ok, _msg = send_sms_code(_phone, _code)
+                        if _ok:
+                            st.session_state.captcha_ans = _code
+                            st.session_state.captcha_phone = _phone
+                            st.session_state.captcha_verified = False
+                            st.session_state.captcha_simulated = (_msg == "模拟发送")
+                            captcha_dialog()
+                        else:
+                            st.error(f"验证码发送失败：{_msg}")
+                # 验证状态提示：通过后显示绿色标记，未通过显示灰色引导
+                if st.session_state.captcha_verified:
+                    st.markdown(
+                        '<p style="text-align:center;color:#5B8C5A;font-size:0.78rem;margin:-0.2rem 0 0.4rem 0;">'
+                        '✅ 验证码已验证</p>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(
+                        '<p style="text-align:center;color:#B8A9C9;font-size:0.72rem;margin:-0.2rem 0 0.4rem 0;">'
+                        '点击上方按钮获取验证码</p>',
+                        unsafe_allow_html=True,
+                    )
+                if st.button("🐾 验证并进入", key="login_submit_btn", use_container_width=True, type="primary"):
+                    _phone = login_phone.strip()
+                    if not (_phone.isdigit() and len(_phone) == 11):
+                        st.error("请输入正确的11位手机号哦")
+                    elif not st.session_state.captcha_verified:
+                        st.error("请先点击「获取验证码」完成验证")
+                    elif _phone != st.session_state.captcha_phone:
+                        st.error("手机号与验证码发送号码不一致，请重新获取验证码")
+                    else:
+                        st.session_state.logged_in = True
+                        st.session_state.phone_num = _phone
+                        st.session_state.page_state = "test"   # 登录成功 → 进入森林微测试破冰
+                        st.rerun()
+
+            # 游客模式：无需手机号和验证码直接进入；与登录栏同处一张卡片，不再单独空出一行
             st.markdown(
-                '<p style="text-align:center;color:#8E7CA8;font-size:0.85rem;margin:0.3rem 0 0.8rem 0;">'
-                '为了保护你的绝对隐私，请使用手机号无痕登录。</p>',
+                '<div style="text-align:center;color:#B8A9C9;font-size:0.72rem;margin:8px 0 2px 0;">'
+                '— 或者 —</div>',
                 unsafe_allow_html=True,
             )
-            login_phone = st.text_input("📱 请输入手机号", key="login_phone", placeholder="11位手机号", max_chars=11)
-            # 获取验证码：校验手机号 → 生成6位随机数字 → 通过短信宝发送 → 弹出对话框输入
-            if st.button("📬 获取验证码", key="get_captcha_btn", use_container_width=True):
-                _phone = login_phone.strip()
-                if not (_phone.isdigit() and len(_phone) == 11):
-                    st.error("请先输入正确的11位手机号哦")
-                else:
-                    _code = "".join(random.choices("0123456789", k=6))   # 6位随机数字验证码
-                    _ok, _msg = send_sms_code(_phone, _code)
-                    if _ok:
-                        st.session_state.captcha_ans = _code
-                        st.session_state.captcha_phone = _phone
-                        st.session_state.captcha_verified = False
-                        st.session_state.captcha_simulated = (_msg == "模拟发送")
-                        captcha_dialog()
-                    else:
-                        st.error(f"验证码发送失败：{_msg}")
-            # 验证状态提示：通过后显示绿色标记，未通过显示灰色引导
-            if st.session_state.captcha_verified:
-                st.markdown(
-                    '<p style="text-align:center;color:#5B8C5A;font-size:0.78rem;margin:-0.2rem 0 0.4rem 0;">'
-                    '✅ 验证码已验证</p>',
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    '<p style="text-align:center;color:#B8A9C9;font-size:0.72rem;margin:-0.2rem 0 0.4rem 0;">'
-                    '点击上方按钮获取验证码</p>',
-                    unsafe_allow_html=True,
-                )
-            if st.button("🐾 验证并进入", key="login_submit_btn", use_container_width=True, type="primary"):
-                _phone = login_phone.strip()
-                if not (_phone.isdigit() and len(_phone) == 11):
-                    st.error("请输入正确的11位手机号哦")
-                elif not st.session_state.captcha_verified:
-                    st.error("请先点击「获取验证码」完成验证")
-                elif _phone != st.session_state.captcha_phone:
-                    st.error("手机号与验证码发送号码不一致，请重新获取验证码")
-                else:
-                    st.session_state.logged_in = True
-                    st.session_state.phone_num = _phone
-                    st.session_state.page_state = "test"   # 登录成功 → 进入森林微测试破冰
-                    st.rerun()
+            if st.button("🐱 游客模式直接进入", key="guest_login_btn", use_container_width=True):
+                st.session_state.logged_in = True
+                st.session_state.phone_num = ""
+                st.session_state.is_guest = True
+                st.session_state.page_state = "test"
+                st.rerun()
 
-    # 游客模式：无需手机号和验证码，直接进入（独立于用户登录栏之外）
-    _, guest_col, _ = st.columns([1, 1.2, 1])
-    with guest_col:
-        if st.button("🐱 游客模式直接进入", key="guest_login_btn", use_container_width=True):
-            st.session_state.logged_in = True
-            st.session_state.phone_num = ""
-            st.session_state.is_guest = True
-            st.session_state.page_state = "test"
-            st.rerun()
 
     # 老师登录入口（独立于用户登录）
     st.markdown("<div style='text-align:center; margin-top:0.8rem;'></div>", unsafe_allow_html=True)
@@ -2021,43 +2495,72 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# ==================== 右上角用户信息卡（含退出登录） ====================
+# 固定在页面右上角（样式见 .st-key-corner_user_box），不占侧边栏、不随聊天内容滚动
+with st.container(key="corner_user_box"):
+    _u_phone = st.session_state.phone_num
+    _u_masked = _u_phone[:3] + "****" + _u_phone[-4:] if len(_u_phone) == 11 else "****"
+    _u_who = "🐾 游客" if st.session_state.is_guest else f"🐱 {get_nickname()}"
+    with st.popover(f"👤 {_u_who}"):
+        st.markdown(
+            '<div style="text-align:center; color:#8E7CA8; font-size:0.75rem; '
+            'margin-bottom:0.4rem;">🔒 以下信息仅你可见</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(f"**📱 手机号**：{_u_masked}")
+        st.markdown(f"**🐱 匿名昵称**：{get_nickname()}")
+        st.markdown(f"**🔒 会话编号**：`{get_session_id()}`")
+        st.markdown("**✅ 登录状态**：已登录" if not st.session_state.is_guest else "**🐾 登录状态**：游客模式")
+        st.markdown("---")
+        # 退出登录与用户信息放在同一张卡片里，点开即见
+        if st.button("🚪 退出登录", key="logout_btn_top_right", use_container_width=True):
+            st.session_state.logged_in = False
+            st.session_state.phone_num = ""
+            st.session_state.is_guest = False
+            st.session_state.captcha_ans = None
+            st.session_state.captcha_verified = False
+            st.session_state.captcha_phone = ""
+            st.session_state.captcha_simulated = False
+            st.session_state.page_state = "login"
+            st.session_state.test_q_idx = None
+            st.session_state.test_answered = False
+            st.session_state.voice_spoken_idx = -1   # 重置播报索引，防止重新登录后朗读旧消息
+            st.session_state.gentle_tasks = []       # 退出时清空本地的温柔清单
+            st.rerun()
+
 # ==================== 侧边栏 ====================
 with st.sidebar:
+    # 猫咪头像置顶：进页面第一眼先看到猫咪（固定 200px、水平居中，拖宽/拖窄侧边栏都不偏移）
+    if CAT_AVATAR_B64:
+        st.markdown(
+            f'<div class="side-cat-wrap">'
+            f'<img src="data:image/png;base64,{CAT_AVATAR_B64}" class="side-cat-avatar" alt="树洞猫咪">'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.image(CAT_AVATAR, width=200)
+
+    # 头像下方标题
+    st.markdown(
+        '<div style="text-align:center; margin:2px 0 10px 0;">'
+        '<span style="font-size:1.3rem; font-weight:700; color:#6C5B7B;">🐱 你的专属树洞猫咪</span>'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown("---")
+
     # 深夜模式开关（深夜倾诉场景：切换至深紫夜空护眼主题）
-    _dark = st.toggle("🌙 深夜模式", key="dark_mode", help="深夜倾诉时切换至护眼暗色主题")
-    if _dark:
-        st.markdown(_DARK_MODE_CSS, unsafe_allow_html=True)
+    # 样式已在页面分支之前全局注入（登录页/破冰页/聊天页背景一起变暗），这里只留开关
+    _dark = st.toggle("🌙 深夜模式", key="dark_mode", help="护眼暗色主题；晚上 22:00 后会自动开启，也可以随时手动切换")
 
     # 语音播报开关（AI回复自动朗读，温柔女声陪伴）
     _voice_on = st.toggle("🔊 语音播报", key="voice_enabled", help="开启后AI回复自动朗读出来")
     if not _voice_on:
         voice_stop_component()   # 关闭开关时立即停止当前朗读
 
-    # 用户信息：默认收缩，点开才显示手机号等登录信息（隐私优先，不直接暴露）
-    _phone = st.session_state.phone_num
-    _masked_phone = _phone[:3] + "****" + _phone[-4:] if len(_phone) == 11 else "****"
-    with st.popover("👤 用户信息 · 点击展开", use_container_width=True):
-        st.markdown(
-            '<div style="text-align:center; color:#8E7CA8; font-size:0.75rem; '
-            'margin-bottom:0.5rem;">🔒 以下信息仅你可见</div>',
-            unsafe_allow_html=True,
-        )
-        st.markdown(f"**📱 手机号**:{_masked_phone}")
-        st.markdown(f"**🐱 匿名昵称**:{get_nickname()}")
-        st.markdown(f"**🔒 会话编号**:`{get_session_id()}`")
-        st.markdown("**✅ 登录状态**:已登录" if not st.session_state.is_guest else "**🐾 登录状态**:游客模式")
     st.markdown("---")
-
-    # 顶部标题
-    st.markdown(
-        '<div style="text-align:center; margin-bottom:12px;">'
-        '<span style="font-size:1.3rem; font-weight:700; color:#6C5B7B;">🐱 你的专属树洞猫咪</span>'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
-    # 猫咪头像图片（居中展示）
-    st.image(CAT_AVATAR, width=200)
 
     # 今日猫咪语录：按日期随机轮换，同一天看到同一句（稳定感），每天换新（新鲜感）
     _today = datetime.now().strftime("%Y%m%d")
@@ -2080,25 +2583,26 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    # 免责声明（醒目黄色警示框，合规必备）
+    # 免责声明（醒目黄色警示框，合规必备；不重复热线号码，号码统一放在下方紧急通道，避免信息重叠）
     st.warning(
         "⚠️ **声明**：本应用为 AI 助手，旨在提供情绪缓冲与陪伴，"
-        "**不能替代专业心理咨询**。如遇严重心理危机，请务必联系专业医生"
-        "或拨打 24 小时心理援助热线：**400-161-9995**。"
+        "**不能替代专业心理咨询**。如遇严重心理危机，请务必联系专业医生，"
+        "或直接使用下方「🆘 紧急求助通道」中的 24 小时热线。"
     )
 
-    # 联网词库状态：只读 session_state 中最近一次拉取结果，不触发API请求（避免阻塞页面进入）
-    # 首次进入时显示"待命同步"，用户发第一条消息后自动拉取并更新
-    live_high = st.session_state.get("live_kw_high", [])
-    live_ambiguous = st.session_state.get("live_kw_ambiguous", [])
-    if live_high or live_ambiguous:
-        st.success(
-            f"🌐 **危机词库已联网更新**\n\n"
-            f"本次同步新增高危词 {len(live_high)} 个、歧义词 {len(live_ambiguous)} 个，"
-            f"每小时自动拉取最新网络黑话。"
-        )
-    else:
-        st.info("🌐 危机词库：正在待命同步，当前使用本地内置词库（发送消息后自动拉取最新网络黑话）。")
+    # 联网词库状态：折叠收纳，默认收起，想看时才展开（不占侧边栏版面）
+    # 只读 session_state 中最近一次拉取结果，不触发API请求（避免阻塞页面进入）
+    with st.expander("🌐 危机词库状态（点击展开）"):
+        live_high = st.session_state.get("live_kw_high", [])
+        live_ambiguous = st.session_state.get("live_kw_ambiguous", [])
+        if live_high or live_ambiguous:
+            st.success(
+                f"**已联网更新**\n\n"
+                f"本次同步新增高危词 {len(live_high)} 个、歧义词 {len(live_ambiguous)} 个，"
+                f"每小时自动拉取最新网络黑话。"
+            )
+        else:
+            st.info("正在待命同步，当前使用本地内置词库（发送消息后自动拉取最新网络黑话）。")
 
     # 情绪资料库：常见情绪的应对小贴士
     with st.expander("📚 情绪小贴士"):
@@ -2120,59 +2624,99 @@ with st.sidebar:
             "先做一件最小的事，比如出门走走。"
         )
 
-    # 紧急求助通道：常驻侧边栏，危机时刻一键可见（与免责声明互补，更醒目）
+    # 紧急求助通道：常驻侧边栏，危机时刻一键可见（热线集中在这里，去重不重复）
     st.markdown(
         '<div class="side-emergency">'
         '<div class="emg-title">🆘 紧急求助通道</div>'
-        '全国24小时心理援助热线<br>'
+        '希望24热线（24 小时）<br>'
         '<span class="emg-phone">400-161-9995</span><br>'
         '北京心理危机研究与干预中心<br>'
-        '<span class="emg-phone">010-82951332</span><br>'
-        '生命热线（希望24）<br>'
-        '<span class="emg-phone">400-161-9995</span>'
+        '<span class="emg-phone">010-82951332</span>'
         '</div>',
         unsafe_allow_html=True,
     )
 
-    # 今日温柔小任务：每天一个小行动，鼓励用户迈出微小一步
-    _tasks = [
-        "给今天的自己打个分，哪怕只有 1 分也是存在过的证明",
-        "喝一杯温水，感受它流过喉咙的温度",
-        "抬头看看天空，不管是蓝天、乌云还是星星",
-        "对镜子里的自己说一句：辛苦了",
-        "深呼吸三次，吸气 4 秒，呼气 6 秒",
-        "摸一摸身边柔软的东西，感受它的触感",
-        "写下三件今天发生的小事，不分好坏",
-        "伸个懒腰，把身体绷紧再完全放松",
-    ]
-    random.seed(int(_today) + 7)
-    _today_task = random.choice(_tasks)
-    st.markdown(
-        f'<div class="side-task">'
-        f'<div class="task-label">🌱 今日温柔小任务</div>'
-        f'{_today_task}</div>',
-        unsafe_allow_html=True,
-    )
+    # 🌿 温柔小任务：折叠收纳；用户自己写下想做的事，带标签/日期，可单条删除；
+    # 清单会同步给猫咪（见 gentle_tasks_context），聊到相关话题时会温柔提及、轻轻鼓励
+    with st.expander("🌿 温柔小任务 · 写给你自己"):
+        # 今日推荐任务：每天换一条，给个起步的灵感
+        _task_pool = [
+            "给今天的自己打个分，哪怕只有 1 分也是存在过的证明",
+            "喝一杯温水，感受它流过喉咙的温度",
+            "抬头看看天空，不管是蓝天、乌云还是星星",
+            "对镜子里的自己说一句：辛苦了",
+            "深呼吸三次，吸气 4 秒，呼气 6 秒",
+            "摸一摸身边柔软的东西，感受它的触感",
+            "写下三件今天发生的小事，不分好坏",
+            "伸个懒腰，把身体绷紧再完全放松",
+        ]
+        random.seed(int(_today) + 7)
+        _today_task = random.choice(_task_pool)
+        st.markdown(
+            f'<div class="side-task">'
+            f'<div class="task-label">🌱 今日推荐小任务</div>'
+            f'{_today_task}</div>',
+            unsafe_allow_html=True,
+        )
+
+        # 自己写一条：用表单，提交后输入框自动清空
+        with st.form("gentle_task_form", clear_on_submit=True):
+            _gt_txt = st.text_input(
+                "想为自己做的一件小事",
+                placeholder="比如：今晚 11 点前放下手机 / 给自己煮碗面",
+                label_visibility="collapsed",
+            )
+            _gt_tag = st.selectbox(
+                "给它贴个标签",
+                ["今日", "本周", "慢慢来", "心情好时"],
+                label_visibility="collapsed",
+            )
+            _gt_submit = st.form_submit_button("➕ 加进温柔清单", use_container_width=True)
+
+        if _gt_submit:
+            _gt_new = (_gt_txt or "").strip()
+            if _gt_new:
+                st.session_state.gentle_tasks.append({
+                    "id": datetime.now().strftime("%H%M%S%f"),
+                    "text": _gt_new[:80],
+                    "tag": _gt_tag,
+                    "day": datetime.now().strftime("%m-%d"),
+                })
+
+        # 清单：标签 + 日期 + 删除按钮
+        _gt_list = st.session_state.gentle_tasks
+        with st.container(key="gentle_task_list"):
+            if not _gt_list:
+                st.caption("还没有写下什么～想到一件就写一件，哪怕很小很小。")
+            else:
+                st.markdown(
+                    f'<div style="font-size:0.72rem;color:#8FA894;margin:2px 0 6px 0;">'
+                    f'🌿 一共 {len(_gt_list)} 件想为自己做的事</div>',
+                    unsafe_allow_html=True,
+                )
+                for _gt in list(_gt_list)[-8:]:
+                    _gt_c1, _gt_c2 = st.columns([5, 1])
+                    with _gt_c1:
+                        st.markdown(
+                            f'<div class="gt-item">'
+                            f'<span class="gt-tag">{_gt.get("tag", "今日")}</span>'
+                            f'<span class="gt-day">{_gt.get("day", "")}</span><br>'
+                            f'{_gt.get("text", "")}</div>',
+                            unsafe_allow_html=True,
+                        )
+                    with _gt_c2:
+                        if st.button("🗑", key=f"gt_del_{_gt['id']}", help="完成或删除这一条"):
+                            st.session_state.gentle_tasks = [
+                                x for x in st.session_state.gentle_tasks if x["id"] != _gt["id"]
+                            ]
+                            st.rerun()
 
     # 底部清空对话按钮
     if st.button("清空情绪，重新开始", use_container_width=True):
         st.session_state.messages = [{"role": "assistant", "content": GREETING}]
         st.rerun()
 
-    # 退出登录按钮：清空登录状态回到登录页
-    if st.button("🚪 退出登录", use_container_width=True):
-        st.session_state.logged_in = False
-        st.session_state.phone_num = ""
-        st.session_state.is_guest = False
-        st.session_state.captcha_ans = None
-        st.session_state.captcha_verified = False
-        st.session_state.captcha_phone = ""
-        st.session_state.captcha_simulated = False
-        st.session_state.page_state = "login"
-        st.session_state.test_q_idx = None
-        st.session_state.test_answered = False
-        st.session_state.voice_spoken_idx = -1   # 重置播报索引，防止重新登录后朗读旧消息
-        st.rerun()
+    # 退出登录已移到右上角「用户信息」卡片里，与账号信息放在一起
 
     # 管理员登录入口已移至主界面右上角（st.popover），侧边栏不再显示
 
@@ -2484,7 +3028,7 @@ if _voice_msg_raw and len(_voice_msg_raw) > 20 and _voice_msg_raw != st.session_
         st.session_state.messages.append({"role": "user", "content": _voice_text or "[语音消息]", "audio": _audio_b64, "emotion": _emotion})
 
         _vm_for_api = (
-            [{"role": "system", "content": SYSTEM_PROMPT}]
+            [{"role": "system", "content": SYSTEM_PROMPT + gentle_tasks_context()}]
             + [{k: v for k, v in m.items() if k in ("role", "content")} for m in st.session_state.messages[-MAX_HISTORY:]]
         )
         with st.chat_message("assistant", avatar=CAT_AVATAR):
@@ -2573,7 +3117,7 @@ if prompt := st.chat_input("跟我说点什么吧..."):
 
     # 构造传给大模型的消息列表（system 提示词 + 最近 MAX_HISTORY 条历史）
     messages_for_api = (
-        [{"role": "system", "content": SYSTEM_PROMPT}]
+        [{"role": "system", "content": SYSTEM_PROMPT + gentle_tasks_context()}]
         + st.session_state.messages[-MAX_HISTORY:]
     )
 
