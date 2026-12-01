@@ -965,12 +965,8 @@ if "phone_num" not in st.session_state:
     st.session_state.phone_num = ""       # 登录手机号（仅内存，脱敏展示）
 if "is_guest" not in st.session_state:
     st.session_state.is_guest = False     # 游客模式（无需手机号验证码直接进入）
-if "voice_enabled" not in st.session_state:
-    st.session_state.voice_enabled = False # 语音播报开关（AI回复自动朗读）
 if "voice_input_text" not in st.session_state:
     st.session_state.voice_input_text = "" # 语音识别出的文字（待发送）
-if "voice_spoken_idx" not in st.session_state:
-    st.session_state.voice_spoken_idx = -1 # 已播报的最新消息索引（防重复朗读）
 if "gentle_tasks" not in st.session_state:
     # 温柔小任务清单：用户自己写下的"想为自己做的小事"，带标签/日期，可增可删
     st.session_state.gentle_tasks = []
@@ -1136,7 +1132,6 @@ def send_sms_code(phone: str, code: str):
 
 # ==================== 语音系统（浏览器原生 Web Speech API，免费无需额外服务） ====================
 # 语音输入：webkitSpeechRecognition 识别中文语音 → 自动填入聊天输入框
-# 语音播报：speechSynthesis 将 AI 回复朗读出来（温柔女声）
 
 def voice_component():
     """统一语音按钮：嵌入聊天输入栏，点击弹出菜单选择模式
@@ -1550,51 +1545,62 @@ def voice_component():
 """, height=0)
 
 
-def voice_output_component(text):
-    """渲染语音播报组件：用浏览器原生 speechSynthesis 朗读文本（温柔中文女声）
-    注意：使用 window.parent.speechSynthesis，确保语音在主页面上下文中运行，
-    这样退出登录后 voice_stop_component 才能跨组件停止播报。"""
+def auto_speak(text):
+    """前端原生 SpeechSynthesis 朗读：rate=0.85、pitch=1.1、zh-CN；仅在有文本时朗读。"""
     import json as _json
     import streamlit.components.v1 as components
+    if text is None:
+        return
+    text = str(text).strip()
+    if not text:
+        return
     _safe = _json.dumps(text)
     components.html(f"""
 <div style="display:none;"></div>
 <script>
 (function(){{
-    const w = window.parent;
-    const synth = w.speechSynthesis;
-    if (!synth) return;
+    var parent = window.parent || window;
+    var synth = parent.speechSynthesis || window.speechSynthesis;
+    var Utterance = parent.SpeechSynthesisUtterance || window.SpeechSynthesisUtterance;
+    if (!synth || !Utterance) return;
     synth.cancel();
-    const u = new w.SpeechSynthesisUtterance({_safe});
-    u.lang = 'zh-CN';
-    u.rate = 0.92;
-    u.pitch = 1.08;
-    u.volume = 1.0;
-    // 优先选择中文女声
+    var msg = new Utterance({_safe});
+    msg.lang = 'zh-CN';
+    msg.rate = 0.85;
+    msg.pitch = 1.1;
+    msg.volume = 1.0;
     function pickVoice(){{
-        const vs = synth.getVoices();
-        const zh = vs.filter(v => v.lang && v.lang.startsWith('zh'));
-        const female = zh.find(v => /female|女|xiaoxiao|yaoyao|huihui|tingting/i.test(v.name));
-        u.voice = female || zh[0] || null;
+        var voices = synth.getVoices();
+        var zh = voices.filter(function(v){{ return v.lang && v.lang.toLowerCase().indexOf('zh') === 0; }});
+        if (zh.length > 0) {{
+            var nice = zh.find(function(v){{ return /xiaoxiao|xiaoyi|yunxia|yunjian|yaoyao|huihui|tingting/i.test(v.name); }});
+            msg.voice = nice || zh[0];
+        }}
     }}
-    pickVoice();
-    if (synth.onvoiceschanged !== undefined) synth.onvoiceschanged = pickVoice;
-    synth.speak(u);
+    function speak(){{ pickVoice(); synth.speak(msg); }}
+    if (synth.getVoices && synth.getVoices().length > 0) {{
+        speak();
+    }} else {{
+        if (synth.onvoiceschanged !== undefined) {{
+            synth.onvoiceschanged = speak;
+        }}
+        setTimeout(speak, 600);
+    }}
 }})();
 </script>
 """, height=1)
 
 
-def voice_stop_component():
-    """渲染语音停止组件：停止语音播报（退出登录/返回主页时调用）
-    麦克风按钮在 stChatInput 内部，登录页/破冰页隐藏聊天栏时按钮自动不可见，无需手动移除。"""
+def stop_speak():
+    """停止当前语音播报（退出/关闭开关时调用）。"""
     import streamlit.components.v1 as components
     components.html("""
 <div style="display:none;"></div>
 <script>
 (function(){
-    const w = window.parent;
-    if (w.speechSynthesis) w.speechSynthesis.cancel();
+    var p = window.parent;
+    if (p && p.speechSynthesis) p.speechSynthesis.cancel();
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
 })();
 </script>
 """, height=1)
@@ -1622,8 +1628,6 @@ def captcha_dialog():
 
 # ==================== 登录页：手机号 + 短信宝验证码无痕登录 ====================
 if not st.session_state.logged_in:
-    # 返回主页面时停止语音播报（防止退出登录后语音仍在朗读）
-    voice_stop_component()
     # 登录页隐藏侧边栏与聊天输入框 + 封面内容垂直居中（消除下方大片留白）
     st.markdown("""
     <style>
@@ -2031,8 +2035,6 @@ FOREST_QUESTIONS = [
 
 # ---------- 破冰测试页渲染（page_state == 'test'） ----------
 if st.session_state.page_state == "test":
-    # 破冰页移除麦克风按钮（聊天栏未显示，按钮不应悬浮）
-    voice_stop_component()
     # 破冰页隐藏侧边栏与聊天输入框，内容居中聚焦
     st.markdown("""
     <style>
@@ -2129,7 +2131,6 @@ with st.container(key="corner_user_box"):
             st.session_state.page_state = "login"
             st.session_state.test_q_idx = None
             st.session_state.test_answered = False
-            st.session_state.voice_spoken_idx = -1   # 重置播报索引，防止重新登录后朗读旧消息
             st.session_state.gentle_tasks = []       # 退出时清空本地的温柔清单
             st.rerun()
 
@@ -2157,9 +2158,9 @@ with st.sidebar:
     st.markdown("---")
 
     # 语音播报开关（AI回复自动朗读，温柔女声陪伴）
-    _voice_on = st.toggle("🔊 语音播报", key="voice_enabled", help="开启后AI回复自动朗读出来")
-    if not _voice_on:
-        voice_stop_component()   # 关闭开关时立即停止当前朗读
+    enable_voice = st.toggle("🔊 开启语音播报", value=True, key="enable_voice", help="开启后AI回复自动朗读出来")
+    if not enable_voice:
+        stop_speak()
 
     st.markdown("---")
 
@@ -2489,14 +2490,6 @@ for message in st.session_state.messages:
         else:
             st.markdown(message["content"])
 
-# 语音播报：检测到新AI回复且开关开启时自动朗读（只播最新一条，不重复播报）
-if st.session_state.voice_enabled and st.session_state.messages:
-    _last_idx = len(st.session_state.messages) - 1
-    _last_msg = st.session_state.messages[-1]
-    if _last_msg["role"] == "assistant" and st.session_state.voice_spoken_idx != _last_idx:
-        st.session_state.voice_spoken_idx = _last_idx
-        voice_output_component(_last_msg["content"])
-
 # 危机后自愿联系区域：危机触发后让学生自愿决定是否被联系（数据隔离，仅存联系方式）
 if st.session_state.get("contact_submitted"):
     st.success("💌 已经收到啦，老师会尽快联系你。猫咪一直在这里陪着你~🐾")
@@ -2646,6 +2639,8 @@ if _voice_msg_raw and len(_voice_msg_raw) > 20 and _voice_msg_raw != st.session_
                 response = "喵…猫咪的信号好像不太好，稍等一下再试试好吗？🐾"
                 st.markdown(response)
         st.session_state.messages.append({"role": "assistant", "content": response})
+        if st.session_state.get("enable_voice", True):
+            auto_speak(response)
 
 # 接收用户输入
 if prompt := st.chat_input("跟我说点什么吧..."):
@@ -2739,3 +2734,5 @@ if prompt := st.chat_input("跟我说点什么吧..."):
 
     # 保存助手回复到对话历史
     st.session_state.messages.append({"role": "assistant", "content": response})
+    if st.session_state.get("enable_voice", True):
+        auto_speak(response)
