@@ -404,6 +404,19 @@ def update_alert_contact(session_id, contact, student_id=None, student_phone=Non
 # ==================== 自定义 CSS：治愈系树洞风格 ====================
 st.markdown("""
 <style>
+/* TTS 播放器隐藏兜底：带 data-tts-hidden 标记的移出视口（JS 认领后生效，防闪现） */
+[data-testid="stAudio"][data-tts-hidden] {
+    position: fixed !important;
+    left: -9999px !important;
+    bottom: 0 !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
 /* 整体背景：浅米色到淡薄荷绿柔和渐变 + 极淡纸纹纹理，极简治愈系（兼容新版 Streamlit 多层容器） */
 .stApp, [data-testid="stMain"], [data-testid="stAppViewContainer"] {
     background:
@@ -1724,7 +1737,10 @@ async def generate_audio(text, voice="zh-CN-XiaoxiaoNeural"):
 
 def auto_speak(text):
     """语音播报主入口：
-    - 主通道：edge-tts 晓晓神经网络女声（真人感强），asyncio.run 同步等待 bytes，
+    - 播放前先强制清空旧语音（speechSynthesis 队列 + 暂停所有已渲染的 stAudio），
+      彻底防止上一条回复还在播/多实例叠加造成"重音/回音/机械重读"
+    - 主通道：edge-tts 晓晓神经网络女声（真人感强），传入整段完整文本一次性合成
+      （绝不碎片化合成，保证语流连贯平滑），asyncio.run 同步等待 bytes，
       st.audio(format="audio/mp3", autoplay=True) 直接自动播放
     - 兜底：edge-tts 网络/服务失败时，退回本地 Yaoyao 逐句合成 WAV（保证有声音）
     - 空文本/None 直接返回不朗读（防止页面刷新时空读）"""
@@ -1733,6 +1749,8 @@ def auto_speak(text):
     text = _tts_clean(text)
     if not text:
         return
+    # 【关键】每次播放新语音前，先终止一切在播/排队中的旧语音（防重叠回音）
+    _cancel_previous_tts()
     # 主通道：edge-tts 云端晓晓（实测网络间歇性重置，失败是秒级报错，多重试几把代价小）
     for _attempt in range(4):
         try:
@@ -1750,11 +1768,39 @@ def auto_speak(text):
     _play_silent(base64.b64decode(_wav_b64), "audio/wav")
 
 
+def _cancel_previous_tts():
+    """播放新语音前强制清空旧的播放通道，防止声音叠加（重音/回音）：
+    1. 浏览器 speechSynthesis 队列 cancel()（若历史上残留 utterance 会叠加）
+    2. 页面上所有已渲染的 stAudio（TTS 播放器）立即 pause + 归零——
+       上一条回复的音频即使还在播也会被当场掐断，绝不与新语音重叠"""
+    import streamlit.components.v1 as components
+    components.html(
+        """
+<script>
+(function () {
+    var w = window.parent;
+    // 1) 清空浏览器原生语音队列（防残留 utterance 叠加）
+    try { if (w.speechSynthesis) w.speechSynthesis.cancel(); } catch (e) {}
+    // 2) 暂停并归零所有已渲染的 TTS stAudio 播放器
+    try {
+        var audios = w.document.querySelectorAll('audio');
+        for (var i = 0; i < audios.length; i++) {
+            var a = audios[i];
+            try { a.pause(); a.currentTime = 0; } catch (e) {}
+        }
+    } catch (e) {}
+})();
+</script>
+""",
+        height=0,
+    )
+
+
 def _play_silent(audio_bytes, fmt):
     """渲染 TTS 音频：autoplay=True（Streamlit 官方自动播放通道，实测可靠出声；
     不能用 iframe JS 调 play()——会被 Chrome 自动播放策略静默拦截，之前踩过坑）。
-    隐藏方式：JS 认领"页面上最后一个未标记的 stAudio"（TTS 音频总是最后渲染；
-    每个 iframe 只认领一个，即使 iframe 乱序执行也不会错认用户语音回放）。"""
+    隐藏方式：JS 认领"页面上最后一个未标记的 stAudio"，连同其容器一起移出视口
+    （position:fixed 屏幕外，元素仍处于已渲染状态，autoplay 不受影响；每个 iframe 只认领一个）。"""
     import streamlit.components.v1 as components
     st.audio(audio_bytes, format=fmt, autoplay=True)
     components.html(
@@ -1771,11 +1817,17 @@ def _play_silent(audio_bytes, fmt):
     el.setAttribute("data-tts-hidden", "1");
     var box = el.parentElement || el;
     [el, box].forEach(function (n) {
-        n.style.height = "0";
+        n.style.position = "fixed";
+        n.style.left = "-9999px";
+        n.style.bottom = "0";
+        n.style.width = "1px";
+        n.style.height = "1px";
         n.style.margin = "0";
         n.style.padding = "0";
         n.style.overflow = "hidden";
         n.style.border = "none";
+        n.style.opacity = "0";
+        n.style.pointerEvents = "none";
     });
 })();
 </script>
@@ -1784,123 +1836,29 @@ def _play_silent(audio_bytes, fmt):
     )
 
 
-def write_stream_and_speak(stream):
-    """流式打字机输出 + 语音紧跟着文字一句一句连贯播放（ChatGPT 语音对话体验）：
-    - st.write_stream 官方打字机效果，同时捕获完整 response 文本
-    - 流式过程中每凑齐一个短句（。！？换行，正则同 re.split(r'(?<=[。！？\\n])')），
-      立即提交后台线程合成（合成延迟与文字生成重叠，用户无感）
-    - 合成完成的句子按顺序渲染隐藏播放器（st.audio autoplay=True 官方自动播放通道），
-      服务端按预计时长节拍逐句渲染，保证连贯不叠音
-    - 开关关闭时只出字不朗读；返回完整回复文本"""
-    import threading
-    import queue as _queue
-    import time as _time
+# （write_stream_and_speak 流式逐句播放已移除：多段音频节拍误差会重叠造成重音/回音，
+#  现改为整段生成完毕后一次性合成朗读，见 auto_speak）
 
-    _voice_on = st.session_state.get("enable_voice", True)
-    _q = _queue.Queue()          # (seq, audio_bytes, fmt)：按句序号入队
-    _threads = []
-    _seq_counter = [0]
 
-    def _synth_sent(seq, sent):
-        """后台线程：单句 edge-tts 合成（重试4次）→ 失败兜底本地 Yaoyao WAV"""
-        def _w():
-            try:
-                for _a in range(4):
-                    try:
-                        _b = asyncio.run(generate_audio(sent))
-                        if _b:
-                            _q.put((seq, _b, "audio/mp3"))
-                            return
-                    except Exception:
-                        continue
-                _b64, _ = _local_tts_wav_b64(sent)
-                if _b64:
-                    _q.put((seq, base64.b64decode(_b64), "audio/wav"))
-            except Exception:
-                pass
-        t = threading.Thread(target=_w, daemon=True)
-        t.start()
-        _threads.append(t)
-
-    # 流式打字机输出（官方 st.write_stream），同时分段派单朗读
-    # 注：为拿到"边流边派单"，这里手写等价于 st.write_stream 的逐字渲染循环，
-    #     视觉效果与 st.write_stream 完全一致（含光标 ▌）
-    placeholder = st.empty()
-    parts = []
-    buf = ""
-    for chunk in stream:
-        try:
-            delta = chunk.choices[0].delta.content or ""
-        except (AttributeError, IndexError):
-            delta = ""
-        parts.append(delta)
-        buf += delta
-        placeholder.markdown("".join(parts) + "▌")
-        # 凑齐短句立即派单（句读切分，与 re.split(r'(?<=[。！？\\n])') 一致）
-        while True:
-            m = re.search(r"[。！？\n]", buf)
-            if not m:
-                break
-            sent, buf = buf[: m.end()], buf[m.end():]
-            _clean = _tts_clean(sent)
-            if _voice_on and _clean:
-                _synth_sent(_seq_counter[0], _clean)
-                _seq_counter[0] += 1
-    placeholder.markdown("".join(parts))
-    response = "".join(parts)
-
-    # 段落切分核对（与 re.split(r'(?<=[。！？\\n])', response) 语义一致的兜底：残余半句）
-    _rest = _tts_clean(buf)
-    if _voice_on and _rest:
-        _synth_sent(_seq_counter[0], _rest)
-        _seq_counter[0] += 1
-
-    if not _voice_on:
-        return response
-
-    # 收尾：等全部句子合成完成，严格按句序号顺序、按预计时长节拍播放（连贯不叠音）
-    _pending = {}
-    _next_seq = 0
-    _next_play_at = 0.0
-    _deadline = _time.time() + 30  # 最长等待30秒，避免云端挂起
-    while _next_seq < _seq_counter[0] and _time.time() < _deadline:
-        try:
-            seq, ab, fmt = _q.get(timeout=1)
-        except _queue.Empty:
-            continue
-        _pending[seq] = (ab, fmt)
-        while _next_seq in _pending:
-            ab, fmt = _pending.pop(_next_seq)
-            _wait = _next_play_at - _time.time()
-            if _wait > 0:
-                _time.sleep(_wait)
-            _play_silent(ab, fmt)
-            # 预计本段时长：edge-tts MP3(24kHz)≈24KB/s，WAV(22.05kHz*16bit)≈44.1KB/s，+0.15s余量
-            _secs = len(ab) / (24000 if fmt == "audio/mp3" else 44100) + 0.15
-            _next_play_at = _time.time() + _secs
-            _next_seq += 1
-    return response
+# （write_stream_and_speak 已移除，见上方说明）
 
 
 def stop_speak():
     """停止当前语音播报（关闭开关/退出登录/返回主页时调用）：
-    暂停正在播放的句子 + 清空 JS 播放队列，正在后台合成的句子即使完成也不再入队播放"""
+    清空 speechSynthesis 队列 + 暂停所有已渲染的 TTS 播放器，防止新旧语音叠加"""
     import streamlit.components.v1 as components
     components.html("""
 <div style="display:none;"></div>
 <script>
 (function(){
     var w = window.parent;
-    var synth = w.speechSynthesis;
-    if (synth) synth.cancel();
-    // 清空边出字边读的播放队列，并暂停当前正在播的句子
-    if (w.__catTtsQ) w.__catTtsQ.length = 0;
-    if (w.__catPlaying) {
-        try { w.__catPlaying.pause(); w.__catPlaying.currentTime = 0; } catch (e) {}
-        w.__catPlaying = null;
-    }
-    // 队列初始化标记也重置：下一次播放时重建队列（旧队列元素已失效）
-    w.__catTtsPumpInit = false;
+    try { if (w.speechSynthesis) w.speechSynthesis.cancel(); } catch (e) {}
+    try {
+        var audios = w.document.querySelectorAll("audio");
+        for (var i = 0; i < audios.length; i++) {
+            try { audios[i].pause(); audios[i].currentTime = 0; } catch (e) {}
+        }
+    } catch (e) {}
 })();
 </script>
 """, height=1)
@@ -2839,14 +2797,10 @@ else:
     for col, q in zip(quick_cols, picked_quick):
         with col:
             if st.button(q["label"], use_container_width=True, key=f"quick_{q['label']}"):
-                # 点击快捷按钮：把文案作为用户消息（带情绪标签，供下轮动态推荐）、预设回复作为猫咪消息
-                btn_emotion = q["emotions"][0] if q["emotions"] else ""
-                st.session_state.messages.append({"role": "user", "content": q["label"], "emotion": btn_emotion})
-                st.session_state.messages.append({"role": "assistant", "content": q["reply"]})
-                # 语音播报：快捷按钮的预设回复（气泡弹出的对话）也朗读
-                if st.session_state.get("enable_voice", True):
-                    auto_speak(q["reply"])
-                st.rerun()
+                # 点击快捷按钮：等同于在输入框发送该文案，走完整 AI 对话流程（风控分流+流式回复+TTS）
+                # Streamlit 按钮点击本身触发 rerun，把文案暂存到 session，由下方统一的 prompt 处理链路接手
+                st.session_state["_quick_prompt"] = q["label"]
+                st.session_state["_quick_emotion"] = q["emotions"][0] if q["emotions"] else ""
 
 # 统一语音按钮：点击弹出菜单选择 说话转文字 / 按住发语音
 voice_component()
@@ -2953,12 +2907,14 @@ if _voice_msg_raw and len(_voice_msg_raw) > 20 and _voice_msg_raw != st.session_
         if st.session_state.get("enable_voice", True):
             auto_speak(response)
 
-# 接收用户输入
-if prompt := st.chat_input("跟我说点什么吧..."):
+# 接收用户输入（快捷按钮与输入框共用此链路：点击按钮 = 以该文案发送消息）
+if prompt := (st.chat_input("跟我说点什么吧...") or st.session_state.pop("_quick_prompt", None)):
     # 提速：风控与情绪检测均已本地化（纯内存关键词匹配，微秒级），
     # 无需线程池并行，直接顺序调用，省掉线程创建与调度开销
     level = detect_crisis_level(prompt)
-    emotion = detect_emotion(prompt)
+    # 快捷按钮消息：优先用按钮自带情绪标签（供下轮动态推荐），本地检测兜底
+    _btn_emotion = st.session_state.pop("_quick_emotion", "")
+    emotion = _btn_emotion or detect_emotion(prompt)
 
     # 三级快速分流（核心提速逻辑，确保大模型复核只在必要时触发）：
     #   level==2 高危词直接命中 → 立即拦截，绝不调大模型
@@ -3038,6 +2994,8 @@ if prompt := st.chat_input("跟我说点什么吧..."):
                 temperature=0.85,  # 适度提高随机性，让回复更像真人、不那么僵硬
                 max_tokens=300,  # 提速：限制回复长度，避免长篇大论拖慢首字输出与整体响应
             )
+            # 防叠音铁律：绝不在流式生成过程中触发语音，必须等整段生成完毕拿到完整 response，
+            # 再一次性合成朗读（多段 autoplay 音频叠加 = 重音/回音/机械重读的根源）
             response = st.write_stream(stream)
         except Exception:
             response = "喵…猫咪的信号好像不太好，稍等一下再试试好吗？🐾"
@@ -3045,6 +3003,6 @@ if prompt := st.chat_input("跟我说点什么吧..."):
 
     # 保存助手回复到对话历史
     st.session_state.messages.append({"role": "assistant", "content": response})
-    # 语音播报：开关开启时朗读 AI 回复（文字消息链路）
+    # 语音播报：开关开启时朗读 AI 回复（完整整段，一次只读一遍）
     if st.session_state.get("enable_voice", True):
         auto_speak(response)
