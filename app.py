@@ -1753,28 +1753,30 @@ def auto_speak(text):
 def _play_silent(audio_bytes, fmt):
     """渲染 TTS 音频：autoplay=True（Streamlit 官方自动播放通道，实测可靠出声；
     不能用 iframe JS 调 play()——会被 Chrome 自动播放策略静默拦截，之前踩过坑）。
-    渲染后用 JS 隐藏紧邻本 iframe 之前的那个播放器（高度压0而非 display:none）。"""
+    隐藏方式：JS 认领"页面上最后一个未标记的 stAudio"（TTS 音频总是最后渲染；
+    每个 iframe 只认领一个，即使 iframe 乱序执行也不会错认用户语音回放）。"""
     import streamlit.components.v1 as components
     st.audio(audio_bytes, format=fmt, autoplay=True)
     components.html(
         """
 <script>
 (function () {
-    var me = window.frameElement;
-    if (!me) return;
-    var prev = me.parentElement ? me.parentElement.previousElementSibling : null;
-    while (prev) {
-        if (prev.getAttribute && prev.getAttribute("data-testid") === "stAudio") break;
-        var inner = prev.querySelector ? prev.querySelector('[data-testid="stAudio"]') : null;
-        if (inner) { prev = inner; break; }
-        prev = prev.previousElementSibling;
+    var doc = window.parent.document;
+    var all = doc.querySelectorAll('[data-testid="stAudio"]');
+    var el = null;
+    for (var i = all.length - 1; i >= 0; i--) {
+        if (!all[i].hasAttribute("data-tts-hidden")) { el = all[i]; break; }
     }
-    if (!prev || !(prev.getAttribute && prev.getAttribute("data-testid") === "stAudio")) return;
-    prev.style.height = "0";
-    prev.style.margin = "0";
-    prev.style.padding = "0";
-    prev.style.overflow = "hidden";
-    prev.style.border = "none";
+    if (!el) return;
+    el.setAttribute("data-tts-hidden", "1");
+    var box = el.parentElement || el;
+    [el, box].forEach(function (n) {
+        n.style.height = "0";
+        n.style.margin = "0";
+        n.style.padding = "0";
+        n.style.overflow = "hidden";
+        n.style.border = "none";
+    });
 })();
 </script>
 """,
@@ -2841,6 +2843,9 @@ else:
                 btn_emotion = q["emotions"][0] if q["emotions"] else ""
                 st.session_state.messages.append({"role": "user", "content": q["label"], "emotion": btn_emotion})
                 st.session_state.messages.append({"role": "assistant", "content": q["reply"]})
+                # 语音播报：快捷按钮的预设回复（气泡弹出的对话）也朗读
+                if st.session_state.get("enable_voice", True):
+                    auto_speak(q["reply"])
                 st.rerun()
 
 # 统一语音按钮：点击弹出菜单选择 说话转文字 / 按住发语音

@@ -1,0 +1,1 @@
+- [语音播报系统重写记录](project_tts_rewrite.md) — 2026-12-01 最终:edge-tts晓晓主通道+逗号级边出字边读+服务端节拍防叠音;iframe JS play()被拦截是致命坑
