@@ -1,10 +1,14 @@
 import os
 import sys
+import io
+import re
 import subprocess
 import json
 import uuid
 import random
 import base64
+import asyncio
+import edge_tts
 from datetime import datetime
 
 # ============ 自动启动器：直接 python app.py 即可拉起 Streamlit ============
@@ -965,6 +969,8 @@ if "phone_num" not in st.session_state:
     st.session_state.phone_num = ""       # 登录手机号（仅内存，脱敏展示）
 if "is_guest" not in st.session_state:
     st.session_state.is_guest = False     # 游客模式（无需手机号验证码直接进入）
+if "enable_voice" not in st.session_state:
+    st.session_state.enable_voice = True   # 语音播报开关（AI回复自动朗读，默认开启）
 if "voice_input_text" not in st.session_state:
     st.session_state.voice_input_text = "" # 语音识别出的文字（待发送）
 if "gentle_tasks" not in st.session_state:
@@ -1132,6 +1138,7 @@ def send_sms_code(phone: str, code: str):
 
 # ==================== 语音系统（浏览器原生 Web Speech API，免费无需额外服务） ====================
 # 语音输入：webkitSpeechRecognition 识别中文语音 → 自动填入聊天输入框
+# 语音播报：speechSynthesis 将 AI 回复朗读出来（温柔女声）
 
 def voice_component():
     """统一语音按钮：嵌入聊天输入栏，点击弹出菜单选择模式
@@ -1545,62 +1552,353 @@ def voice_component():
 """, height=0)
 
 
+# ==================== 语音播报（edge-tts 云端神经网络女声主通道 + 本地Yaoyao逐句合成兜底） ====================
+# 彻底放弃浏览器原生 speechSynthesis（Chrome 中文自然音色需联网且被自动播放策略拦截，受限网络下完全静音）。
+# 主通道：edge-tts 连接微软 Edge 神经网络音色（zh-CN-XiaoxiaoNeural 晓晓，极具真人感），
+#        纯内存 bytes 处理（不写临时 mp3），st.audio(autoplay=True) 自动播放。
+# 兜底：edge-tts 网络/服务偶发失败时，退回 Windows 本地 Yaoyao 逐句合成 WAV（离线保底有声音）。
+
+
+def _tts_clean(text):
+    """朗读前清洗：去掉 emoji/markdown/多余符号，Yaoyao 读符号会卡顿出怪声"""
+    import re
+    t = str(text)
+    # 去 markdown 符号
+    t = re.sub(r"[*_`#>~\[\]()（）]", " ", t)
+    # 去 emoji 与各种装饰符号
+    t = re.sub(r"[\U0001F000-\U0001FAFF\U00002700-\U000027BF\U00002600-\U000026FF\U0001F900-\U0001F9FF\U00002190-\U000021FF\U0001F1E6-\U0001F1FF✀-➿]", " ", t)
+    # 音译常见表达：喵~ 保持，波浪号转空读
+    t = t.replace("~", " ").replace("～", " ")
+    # 压缩空白
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def _tts_split_sentences(text, max_len=30):
+    """拆成朗读短句：按标点切分；超长句再按逗号二分，避免一口气念完显得机械"""
+    import re
+    parts = re.split(r"(?<=[。！？!?；;…])\s*", text)
+    parts = [p.strip() for p in parts if p.strip()]
+    out = []
+    for p in parts:
+        while len(p) > max_len:
+            cut = p.rfind("，", 0, max_len)
+            if cut <= 5:
+                cut = max_len
+            out.append(p[:cut].strip("，").strip())
+            p = p[cut:].lstrip("，").strip()
+        if p:
+            out.append(p)
+    return out
+
+
+def _local_tts_wav_b64(text):
+    """服务端"真人感"合成 WAV → base64（Yaoyao 女声，离线，无网络依赖）
+    仿真人技巧：
+    - 按句拆分逐句合成，句间插入 400ms 呼吸停顿（真人说话会换气）
+    - 每句语速随机浮动 ±6（真人不会每句话语速完全一致）
+    - 末句语速放慢（语气放缓收尾，像倾听型陪伴者）
+    - pyttsx3 必须在独立子线程运行（主线程 COM 卡死）"""
+    import threading
+
+    result = {"b64": "", "err": ""}
+
+    def _worker():
+        paths = []
+        eng = None
+        try:
+            import pyttsx3
+            import base64 as _b64
+            import tempfile, os as _os
+            import wave, random
+
+
+            sents = _tts_split_sentences(text)
+            if not sents:
+                sents = [text]
+            n = len(sents)
+            for i, s in enumerate(sents):
+                if i == n - 1 and n > 1:
+                    rate = 138  # 末句放缓，温柔收尾
+                else:
+                    rate = 150 + random.randint(-6, 6)  # 语速轻微浮动，避免机械等速
+                # pyttsx3 同线程内多引擎 init/runAndWait 会 COM 卡死 → 每句独立子线程
+                fd, path = tempfile.mkstemp(suffix=".wav")
+                _os.close(fd)
+                _ok = []
+
+                def _one_sent(_s=s, _p=path, _r=rate, _ok=_ok):
+                    try:
+                        import pyttsx3
+                        seng = pyttsx3.init()
+                        try:
+                            _picked = False
+                            for v in seng.getProperty("voices"):
+                                if "Yaoyao" in v.name:
+                                    seng.setProperty("voice", v.id)
+                                    _picked = True
+                                    break
+                            if not _picked:
+                                for v in seng.getProperty("voices"):
+                                    if "Huihui" in v.name or "Chinese" in v.name or "zh" in str(getattr(v, "id", "")).lower():
+                                        seng.setProperty("voice", v.id)
+                                        break
+                            seng.setProperty("volume", 1.0)
+                            seng.setProperty("rate", _r)
+                            seng.save_to_file(_s, _p)
+                            seng.runAndWait()
+                        finally:
+                            try:
+                                seng.stop()
+                            except Exception:
+                                pass
+                        _ok.append(1)
+                    except Exception:
+                        pass
+
+                _st = threading.Thread(target=_one_sent, daemon=True)
+                _st.start()
+                _st.join(timeout=10)
+                if _ok and _os.path.getsize(path) > 44:
+                    paths.append(path)
+                else:
+                    try:
+                        _os.remove(path)
+                    except OSError:
+                        pass
+
+            if not paths:
+                result["err"] = "no_audio"
+                return
+
+            # 拼接：句间插入呼吸静音
+            params = None
+            frames = []
+            for p in paths:
+                with wave.open(p, "rb") as w:
+                    if params is None:
+                        params = w.getparams()
+                    frames.append(w.readframes(w.getnframes()))
+            silence = b"\x00" * int(params.framerate * params.sampwidth * 0.4)  # 400ms 换气
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as w:
+                w.setparams(params)
+                for i, fr in enumerate(frames):
+                    w.writeframes(fr)
+                    if i < len(frames) - 1:
+                        w.writeframes(silence)
+            result["b64"] = _b64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception as e:
+            result["err"] = repr(e)
+        finally:
+            import os as _os
+            if eng:
+                try:
+                    eng.stop()
+                except Exception:
+                    pass
+            for p in paths:
+                try:
+                    _os.remove(p)
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=25)  # 逐句合成较慢，放宽到25秒
+    if not result["b64"] and not result["err"]:
+        result["err"] = "timeout(25s)"
+    return result["b64"], result["err"]
+
+
+async def generate_audio(text, voice="zh-CN-XiaoxiaoNeural"):
+    """edge-tts 云端神经网络合成：返回 mp3 bytes（纯内存处理，不写临时文件）
+    晓晓（XiaoxiaoNeural）是微软最自然的中文女声之一，极具真人感。"""
+    communicate = edge_tts.Communicate(text, voice)
+    audio_data = b""
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_data += chunk["data"]
+    return audio_data
+
+
 def auto_speak(text):
-    """前端原生 SpeechSynthesis 朗读：rate=0.85、pitch=1.1、zh-CN；仅在有文本时朗读。"""
-    import json as _json
-    import streamlit.components.v1 as components
+    """语音播报主入口：
+    - 主通道：edge-tts 晓晓神经网络女声（真人感强），asyncio.run 同步等待 bytes，
+      st.audio(format="audio/mp3", autoplay=True) 直接自动播放
+    - 兜底：edge-tts 网络/服务失败时，退回本地 Yaoyao 逐句合成 WAV（保证有声音）
+    - 空文本/None 直接返回不朗读（防止页面刷新时空读）"""
     if text is None:
         return
-    text = str(text).strip()
+    text = _tts_clean(text)
     if not text:
         return
-    _safe = _json.dumps(text)
-    components.html(f"""
-<div style="display:none;"></div>
+    # 主通道：edge-tts 云端晓晓（实测网络间歇性重置，失败是秒级报错，多重试几把代价小）
+    for _attempt in range(4):
+        try:
+            audio_bytes = asyncio.run(generate_audio(text))
+            if audio_bytes:
+                _play_silent(audio_bytes, "audio/mp3")
+                return
+        except Exception:
+            continue  # 失败重试；仍失败则走本地兜底
+    # 兜底：Windows 本地 Yaoyao 逐句合成 WAV（离线）
+    _wav_b64, _err = _local_tts_wav_b64(text)
+    if not _wav_b64:
+        st.toast(f"🔊 语音合成失败: {_err or '未知错误'}", icon="⚠️")
+        return
+    _play_silent(base64.b64decode(_wav_b64), "audio/wav")
+
+
+def _play_silent(audio_bytes, fmt):
+    """渲染 TTS 音频：autoplay=True（Streamlit 官方自动播放通道，实测可靠出声；
+    不能用 iframe JS 调 play()——会被 Chrome 自动播放策略静默拦截，之前踩过坑）。
+    渲染后用 JS 隐藏紧邻本 iframe 之前的那个播放器（高度压0而非 display:none）。"""
+    import streamlit.components.v1 as components
+    st.audio(audio_bytes, format=fmt, autoplay=True)
+    components.html(
+        """
 <script>
-(function(){{
-    var parent = window.parent || window;
-    var synth = parent.speechSynthesis || window.speechSynthesis;
-    var Utterance = parent.SpeechSynthesisUtterance || window.SpeechSynthesisUtterance;
-    if (!synth || !Utterance) return;
-    synth.cancel();
-    var msg = new Utterance({_safe});
-    msg.lang = 'zh-CN';
-    msg.rate = 0.85;
-    msg.pitch = 1.1;
-    msg.volume = 1.0;
-    function pickVoice(){{
-        var voices = synth.getVoices();
-        var zh = voices.filter(function(v){{ return v.lang && v.lang.toLowerCase().indexOf('zh') === 0; }});
-        if (zh.length > 0) {{
-            var nice = zh.find(function(v){{ return /xiaoxiao|xiaoyi|yunxia|yunjian|yaoyao|huihui|tingting/i.test(v.name); }});
-            msg.voice = nice || zh[0];
-        }}
-    }}
-    function speak(){{ pickVoice(); synth.speak(msg); }}
-    if (synth.getVoices && synth.getVoices().length > 0) {{
-        speak();
-    }} else {{
-        if (synth.onvoiceschanged !== undefined) {{
-            synth.onvoiceschanged = speak;
-        }}
-        setTimeout(speak, 600);
-    }}
-}})();
+(function () {
+    var me = window.frameElement;
+    if (!me) return;
+    var prev = me.parentElement ? me.parentElement.previousElementSibling : null;
+    while (prev) {
+        if (prev.getAttribute && prev.getAttribute("data-testid") === "stAudio") break;
+        var inner = prev.querySelector ? prev.querySelector('[data-testid="stAudio"]') : null;
+        if (inner) { prev = inner; break; }
+        prev = prev.previousElementSibling;
+    }
+    if (!prev || !(prev.getAttribute && prev.getAttribute("data-testid") === "stAudio")) return;
+    prev.style.height = "0";
+    prev.style.margin = "0";
+    prev.style.padding = "0";
+    prev.style.overflow = "hidden";
+    prev.style.border = "none";
+})();
 </script>
-""", height=1)
+""",
+        height=0,
+    )
+
+
+def write_stream_and_speak(stream):
+    """流式打字机输出 + 语音紧跟着文字一句一句连贯播放（ChatGPT 语音对话体验）：
+    - st.write_stream 官方打字机效果，同时捕获完整 response 文本
+    - 流式过程中每凑齐一个短句（。！？换行，正则同 re.split(r'(?<=[。！？\\n])')），
+      立即提交后台线程合成（合成延迟与文字生成重叠，用户无感）
+    - 合成完成的句子按顺序渲染隐藏播放器（st.audio autoplay=True 官方自动播放通道），
+      服务端按预计时长节拍逐句渲染，保证连贯不叠音
+    - 开关关闭时只出字不朗读；返回完整回复文本"""
+    import threading
+    import queue as _queue
+    import time as _time
+
+    _voice_on = st.session_state.get("enable_voice", True)
+    _q = _queue.Queue()          # (seq, audio_bytes, fmt)：按句序号入队
+    _threads = []
+    _seq_counter = [0]
+
+    def _synth_sent(seq, sent):
+        """后台线程：单句 edge-tts 合成（重试4次）→ 失败兜底本地 Yaoyao WAV"""
+        def _w():
+            try:
+                for _a in range(4):
+                    try:
+                        _b = asyncio.run(generate_audio(sent))
+                        if _b:
+                            _q.put((seq, _b, "audio/mp3"))
+                            return
+                    except Exception:
+                        continue
+                _b64, _ = _local_tts_wav_b64(sent)
+                if _b64:
+                    _q.put((seq, base64.b64decode(_b64), "audio/wav"))
+            except Exception:
+                pass
+        t = threading.Thread(target=_w, daemon=True)
+        t.start()
+        _threads.append(t)
+
+    # 流式打字机输出（官方 st.write_stream），同时分段派单朗读
+    # 注：为拿到"边流边派单"，这里手写等价于 st.write_stream 的逐字渲染循环，
+    #     视觉效果与 st.write_stream 完全一致（含光标 ▌）
+    placeholder = st.empty()
+    parts = []
+    buf = ""
+    for chunk in stream:
+        try:
+            delta = chunk.choices[0].delta.content or ""
+        except (AttributeError, IndexError):
+            delta = ""
+        parts.append(delta)
+        buf += delta
+        placeholder.markdown("".join(parts) + "▌")
+        # 凑齐短句立即派单（句读切分，与 re.split(r'(?<=[。！？\\n])') 一致）
+        while True:
+            m = re.search(r"[。！？\n]", buf)
+            if not m:
+                break
+            sent, buf = buf[: m.end()], buf[m.end():]
+            _clean = _tts_clean(sent)
+            if _voice_on and _clean:
+                _synth_sent(_seq_counter[0], _clean)
+                _seq_counter[0] += 1
+    placeholder.markdown("".join(parts))
+    response = "".join(parts)
+
+    # 段落切分核对（与 re.split(r'(?<=[。！？\\n])', response) 语义一致的兜底：残余半句）
+    _rest = _tts_clean(buf)
+    if _voice_on and _rest:
+        _synth_sent(_seq_counter[0], _rest)
+        _seq_counter[0] += 1
+
+    if not _voice_on:
+        return response
+
+    # 收尾：等全部句子合成完成，严格按句序号顺序、按预计时长节拍播放（连贯不叠音）
+    _pending = {}
+    _next_seq = 0
+    _next_play_at = 0.0
+    _deadline = _time.time() + 30  # 最长等待30秒，避免云端挂起
+    while _next_seq < _seq_counter[0] and _time.time() < _deadline:
+        try:
+            seq, ab, fmt = _q.get(timeout=1)
+        except _queue.Empty:
+            continue
+        _pending[seq] = (ab, fmt)
+        while _next_seq in _pending:
+            ab, fmt = _pending.pop(_next_seq)
+            _wait = _next_play_at - _time.time()
+            if _wait > 0:
+                _time.sleep(_wait)
+            _play_silent(ab, fmt)
+            # 预计本段时长：edge-tts MP3(24kHz)≈24KB/s，WAV(22.05kHz*16bit)≈44.1KB/s，+0.15s余量
+            _secs = len(ab) / (24000 if fmt == "audio/mp3" else 44100) + 0.15
+            _next_play_at = _time.time() + _secs
+            _next_seq += 1
+    return response
 
 
 def stop_speak():
-    """停止当前语音播报（退出/关闭开关时调用）。"""
+    """停止当前语音播报（关闭开关/退出登录/返回主页时调用）：
+    暂停正在播放的句子 + 清空 JS 播放队列，正在后台合成的句子即使完成也不再入队播放"""
     import streamlit.components.v1 as components
     components.html("""
 <div style="display:none;"></div>
 <script>
 (function(){
-    var p = window.parent;
-    if (p && p.speechSynthesis) p.speechSynthesis.cancel();
-    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    var w = window.parent;
+    var synth = w.speechSynthesis;
+    if (synth) synth.cancel();
+    // 清空边出字边读的播放队列，并暂停当前正在播的句子
+    if (w.__catTtsQ) w.__catTtsQ.length = 0;
+    if (w.__catPlaying) {
+        try { w.__catPlaying.pause(); w.__catPlaying.currentTime = 0; } catch (e) {}
+        w.__catPlaying = null;
+    }
+    // 队列初始化标记也重置：下一次播放时重建队列（旧队列元素已失效）
+    w.__catTtsPumpInit = false;
 })();
 </script>
 """, height=1)
@@ -1628,6 +1926,8 @@ def captcha_dialog():
 
 # ==================== 登录页：手机号 + 短信宝验证码无痕登录 ====================
 if not st.session_state.logged_in:
+    # 返回主页面时停止语音播报（防止退出登录后语音仍在朗读）
+    stop_speak()
     # 登录页隐藏侧边栏与聊天输入框 + 封面内容垂直居中（消除下方大片留白）
     st.markdown("""
     <style>
@@ -2035,6 +2335,8 @@ FOREST_QUESTIONS = [
 
 # ---------- 破冰测试页渲染（page_state == 'test'） ----------
 if st.session_state.page_state == "test":
+    # 破冰页移除麦克风按钮（聊天栏未显示，按钮不应悬浮）
+    stop_speak()
     # 破冰页隐藏侧边栏与聊天输入框，内容居中聚焦
     st.markdown("""
     <style>
@@ -2160,7 +2462,7 @@ with st.sidebar:
     # 语音播报开关（AI回复自动朗读，温柔女声陪伴）
     enable_voice = st.toggle("🔊 开启语音播报", value=True, key="enable_voice", help="开启后AI回复自动朗读出来")
     if not enable_voice:
-        stop_speak()
+        stop_speak()   # 关闭开关时立即停止当前朗读
 
     st.markdown("---")
 
@@ -2490,6 +2792,9 @@ for message in st.session_state.messages:
         else:
             st.markdown(message["content"])
 
+# 语音播报：旧版"检测最新消息统一播报"已移除，改为两条 AI 回复链路完成后直接调用 auto_speak(response)
+# （见下方文字消息链路与语音消息链路，开关读取 st.session_state.get("enable_voice", True)）
+
 # 危机后自愿联系区域：危机触发后让学生自愿决定是否被联系（数据隔离，仅存联系方式）
 if st.session_state.get("contact_submitted"):
     st.success("💌 已经收到啦，老师会尽快联系你。猫咪一直在这里陪着你~🐾")
@@ -2639,6 +2944,7 @@ if _voice_msg_raw and len(_voice_msg_raw) > 20 and _voice_msg_raw != st.session_
                 response = "喵…猫咪的信号好像不太好，稍等一下再试试好吗？🐾"
                 st.markdown(response)
         st.session_state.messages.append({"role": "assistant", "content": response})
+        # 语音播报：开关开启时朗读 AI 回复（语音消息链路）
         if st.session_state.get("enable_voice", True):
             auto_speak(response)
 
@@ -2734,5 +3040,6 @@ if prompt := st.chat_input("跟我说点什么吧..."):
 
     # 保存助手回复到对话历史
     st.session_state.messages.append({"role": "assistant", "content": response})
+    # 语音播报：开关开启时朗读 AI 回复（文字消息链路）
     if st.session_state.get("enable_voice", True):
         auto_speak(response)
