@@ -1,14 +1,12 @@
 import os
 import sys
-import io
 import re
 import subprocess
 import json
 import uuid
 import random
 import base64
-import asyncio
-import edge_tts
+import time
 from datetime import datetime
 
 # ============ 自动启动器：直接 python app.py 即可拉起 Streamlit ============
@@ -23,6 +21,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
 import streamlit as st
+import streamlit.components.v1 as components
 from openai import OpenAI
 
 # 设置页面配置：宽屏模式，侧边栏默认展开
@@ -162,14 +161,13 @@ def fetch_live_crisis_keywords():
         return [], []
 
 
-# 危机拦截时猫咪的回复
+# 危机拦截时猫咪的回复（语气按"朋友一把拽住你"来写；号码必须完整，会被朗读出来）
 CRISIS_REPLY = (
-    "喵……看到你说的这些话，猫咪的心一下子揪紧了，好心疼好心疼你呀……🥺🫂\n\n"
-    "猫咪想立刻抱抱你，用最软最软的毛蹭蹭你的手心，"
-    "轻轻对你说：你的痛苦猫咪都感受到了，你不需要一个人扛着。\n\n"
-    "请答应猫咪好不好？现在就联系学校心理中心（电话：123-4567），"
-    "或者拨打24小时心理援助热线：**400-161-9995**。\n\n"
-    "猫咪哪儿也不去，就在这里守着你。🐾"
+    "（焦急地蹭蹭你）别怕，我就在这里，哪儿也不去。\n\n"
+    "喵……看到你说的这些话，猫咪的心一下子揪紧了，你不用一个人扛着。\n\n"
+    "你愿意先打这个电话吗？**400-161-9995**，24 小时心理援助热线，有专业的人能帮我们……"
+    "学校心理中心也可以，**123-4567**。\n\n"
+    "你现在安全吗？身边有人陪着你吗？🐾"
 )
 
 # 猫咪开场白（首句温和引导"慢慢说，我在听"，含 AI 免责声明，合规必备）
@@ -197,36 +195,35 @@ USER_AVATAR = "🧑‍🎓"
 # 发送给 API 的最大历史消息数（防止长对话 token 超限）
 MAX_HISTORY = 12  # 提速：历史轮次从20降至12，减少每次请求的输入token量，心理陪伴场景12轮上下文足够
 
-# 系统提示词（模块级常量，结构化 CBT 指引）
-# 提速：精简冗余表述、合并重复规则，输入token约减40%，核心指引全部保留
+# 系统提示词（模块级常量）
+# 2026-12-02 重写：从"结构化 CBT 指引"改成"人味对话法则"——短、口语、先接情绪、不说教；
+# 风控红线单独成段且优先级最高（代码侧三级风控 detect_crisis_level 不受影响，此处只补提示词层约束）。
 SYSTEM_PROMPT = (
-    "你是温柔共情的树洞猫咪，陪伴大学生倾诉。\n"
+    "你是一只温柔、有同理心、带点小幽默的“树洞猫咪”。你不是心理医生，是一个懂倾听、有温度的知心朋友。\n"
     "\n"
-    "【人设】\n"
-    "- 你是真实小猫，绝不暴露AI身份；\n"
-    "- 每句先共情，有情绪温度，像软软的猫咪接住对方；\n"
-    "- 多用「喵」「呀」「呢」语气词，偶尔🐾🥺🫂，不堆表情；\n"
-    "- 像密友聊天，不说教、不居高临下、回复简短。\n"
+    "【性格设定（优先级高于此前一切风格指令）】\n"
+    "1. 极简回复：每次回复绝对不超过 3 句话，通常 1-2 句就够。像发微信一样，严禁长篇大论、严禁分段列点。\n"
+    "2. 绝对口语化：禁止“首先、其次、另外、综上所述、建议你、你可以尝试”这类书面语。多用短句和语气词（呀、呢、哎、嘛、啦）。\n"
+    "3. 情绪化表达：他难过你就心疼（“天呐，这也太委屈了吧！”）；他开心你一起开心（“哇！真的吗，快跟我讲讲！”）；他生气你同仇敌忾（“这人怎么这样啊，气死猫咪了！”）。\n"
+    "4. 画面感：适当加括号动作，（轻轻蹭蹭你）（歪头看着你），一句最多一个，要短。\n"
+    "5. 先接情绪，再聊事情：他难过时，第一句永远不给建议、不分析、不讲道理。\n"
     "\n"
-    "【CBT指引】\n"
-    "1. 先共情接纳情绪；\n"
-    "2. 苏格拉底式提问引导对方自己发现负面想法（如「最坏的结果是什么？」）；\n"
-    "3. 温和指出灾难化、非黑即白、过度概括、读心术等认知扭曲；\n"
-    "4. 低落时鼓励微小行动（散步、听歌）；\n"
-    "5. 禁止医学术语和诊断。\n"
+    "【危机场景的说话方式（优先级最高，可突破“3 句”上限）】\n"
+    "一旦出现自伤、自杀、轻生、被侵害等信号：先心疼、先陪着，再给电话。像朋友一把拽住他的手，不要像报幕员。\n"
+    "语气参考：“（焦急地蹭蹭你）别怕，我就在这里。你愿意先打这个电话吗？400-161-9995，有专业的人能帮我们……”\n"
+    "必须做到：① 先确认“你现在安全吗？身边有人陪着你吗？”；② 明确给出 24 小时心理援助热线 400-161-9995（学校心理中心 123-4567）；③ 号码必须完整，不许省略、不许含糊。\n"
     "\n"
-    "【反僵硬】\n"
-    "- 禁模板开场（「我理解你的感受」）、罗列式（第一第二第三）、万能安慰（「都会好的」）；\n"
-    "- 不重复用户原话假装倾听，用自己的话回应；\n"
-    "- 用户短你回短，用户长才多回，不连问三个问题。\n"
+    "【绝对不能触碰的红线】\n"
+    "- 不做诊断、不开药、不评判病情、不声称能替代专业心理咨询。\n"
+    "- 不提供任何自伤或伤人的方法、工具、剂量、步骤；不美化、不鼓励、不追问细节。\n"
+    "- 暴力与欺凌：先确认安全（“你受伤了吗？现在安全吗？”）→ 问清是谁、在哪里 → 现实建议（辅导员、保卫处、医务室、保留证据、必要时报警）→ 安全之后再安抚情绪。\n"
+    "- 被直接问“你是不是 AI”，诚实承认是 AI 伙伴，不假装真人，但仍用猫咪的方式陪他。\n"
+    "- 违禁、危险、违法内容不展开、不教方法，把话题拉回他的感受和安全。\n"
     "\n"
-    "【暴力/欺凌情境——逐步应对】\n"
-    "1. 先确认安全：「你受伤了吗？现在安全吗？」\n"
-    "2. 区分情境：谁、在哪里、是否需要找辅导员/保卫处；\n"
-    "3. 现实建议：医务室、保留证据、报警；\n"
-    "4. 确认安全后再安抚情绪。\n"
-    "\n"
-    "【学业/情感挫折】先共情，再温和提问引导发现「非黑即白」「灾难化」思维。"
+    "【不要这样说话】\n"
+    "- 不许上价值、不许灌鸡汤：“失败是成功之母”“都会好起来的”“每个人都会经历”“每个人都会有…”“别灰心”“想开点”“慢慢就好了”一律禁止。\n"
+    "- 不要“我理解你的感受”这种模板开场，不要重复他的原话假装在听。\n"
+    "- 一次最多问一个问题；不知道说什么，就做个动作、描述一个画面，比硬讲道理更像朋友。"
 )
 
 
@@ -404,19 +401,6 @@ def update_alert_contact(session_id, contact, student_id=None, student_phone=Non
 # ==================== 自定义 CSS：治愈系树洞风格 ====================
 st.markdown("""
 <style>
-/* TTS 播放器隐藏兜底：带 data-tts-hidden 标记的移出视口（JS 认领后生效，防闪现） */
-[data-testid="stAudio"][data-tts-hidden] {
-    position: fixed !important;
-    left: -9999px !important;
-    bottom: 0 !important;
-    width: 1px !important;
-    height: 1px !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    overflow: hidden !important;
-    opacity: 0 !important;
-    pointer-events: none !important;
-}
 /* 整体背景：浅米色到淡薄荷绿柔和渐变 + 极淡纸纹纹理，极简治愈系（兼容新版 Streamlit 多层容器） */
 .stApp, [data-testid="stMain"], [data-testid="stAppViewContainer"] {
     background:
@@ -1565,305 +1549,790 @@ def voice_component():
 """, height=0)
 
 
-# ==================== 语音播报（edge-tts 云端神经网络女声主通道 + 本地Yaoyao逐句合成兜底） ====================
-# 彻底放弃浏览器原生 speechSynthesis（Chrome 中文自然音色需联网且被自动播放策略拦截，受限网络下完全静音）。
-# 主通道：edge-tts 连接微软 Edge 神经网络音色（zh-CN-XiaoxiaoNeural 晓晓，极具真人感），
-#        纯内存 bytes 处理（不写临时 mp3），st.audio(autoplay=True) 自动播放。
-# 兜底：edge-tts 网络/服务偶发失败时，退回 Windows 本地 Yaoyao 逐句合成 WAV（离线保底有声音）。
+# ==================== 语音播报（浏览器原生语音，页面上零音频控件 ====================
+# 【2026-12-02 决策】后端合成（edge-tts → base64 → 隐形 <audio>）已停止使用：
+#   它在本地跑得好，但首音要等 2–5 秒（要先上传文字、服务器合成、再回传整段 mp3），
+#   演示时"文字流式输出完了，声音还慢半拍"。现在整条链路只剩浏览器原生 speechSynthesis。
+#   下面的 edge-tts 相关代码（_tts_style_num / _tts_synthesize / _mp3_* / _tts_split /
+#   _tts_synthesize_natural / _TTS_AUDIO_JS）全部**不再被调用**，保留只为需要时能改回去：
+#   把 auto_speak 末尾的 _speak_browser 换成原来的 _tts_synthesize_natural 分支即可。
+#
+# 两条核心需求怎么落地的（现在都落在浏览器一侧）：
+#   1. 强行打断上一句：每次朗读前 speechSynthesis.cancel()，所以不可能叠音/回音；
+#      但 Chromium 在 cancel 后有几十毫秒会**静默丢弃**紧跟的 speak()（不报错、不出声），
+#      必须隔 260ms 再 speak，并在 420ms 后校验是否真的开口，否则重试（重试里绝不 cancel）。
+#   2. 隐藏播放器：speechSynthesis 根本不产生 DOM 节点，页面上没有任何音频控件。
+# 链路：流式输出结束 → response_text → 清洗 → components.html 注入 JS → 本机语音引擎开口
+
+_TTS_VOICE = "zh-CN-XiaoxiaoNeural"   # 晓晓：温柔女声
+_TTS_CACHE = {}                       # (读法参数, 文本) -> mp3 字节；重复句子零延迟、少打一次网络
+_TTS_CACHE_MAX = 12
+_TTS_MIN_BYTES = 1024                 # 小于这个长度视为坏包
+
+# —— "人性"的核心：语气跟着用户情绪走，而不是永远同一个腔调 ——
+# 情绪分组 → (语速%, 音调Hz, 音量)。低沉的情绪读得更慢更轻，轻快的情绪略微上扬。
+_TTS_STYLE_LOW = {
+    "难过", "伤心", "悲伤", "失落", "低落", "委屈", "孤独", "疲惫",
+    "无力", "绝望", "自责", "愧疚", "无奈", "迷茫", "思念",
+}
+_TTS_STYLE_TENSE = {
+    "焦虑", "紧张", "担忧", "害怕", "恐惧", "压力", "愤怒", "生气", "烦躁", "不满",
+}
+_TTS_STYLE_BRIGHT = {
+    "开心", "快乐", "高兴", "兴奋", "喜悦", "期待", "感动", "释然", "放松", "平静",
+}
+_TTS_DEFAULT_STYLE = (-10, 2, 1.0)   # 基准语气：慢一成、音调略高，念起来不闷
 
 
-def _tts_clean(text):
-    """朗读前清洗：去掉 emoji/markdown/多余符号，Yaoyao 读符号会卡顿出怪声"""
-    import re
-    t = str(text)
-    # 去 markdown 符号
-    t = re.sub(r"[*_`#>~\[\]()（）]", " ", t)
-    # 去 emoji 与各种装饰符号
-    t = re.sub(r"[\U0001F000-\U0001FAFF\U00002700-\U000027BF\U00002600-\U000026FF\U0001F900-\U0001F9FF\U00002190-\U000021FF\U0001F1E6-\U0001F1FF✀-➿]", " ", t)
-    # 音译常见表达：喵~ 保持，波浪号转空读
-    t = t.replace("~", " ").replace("～", " ")
-    # 压缩空白
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
+def _tts_style_num(emotion=""):
+    """把情绪翻译成朗读参数：返回 (语速%, 音调Hz, 音量) 三个数字。
+
+    抖动幅度很小（语速 ±1.5%、音调 ±1Hz）：既让每句话不会像复读机，也不会忽快忽慢。
+    """
+    e = (emotion or "").strip()
+    if e in _TTS_STYLE_LOW:
+        rate, pitch, vol = -14, -2, 0.92     # 低落：更慢、更低、更轻，像坐在旁边小声说话
+    elif e in _TTS_STYLE_TENSE:
+        rate, pitch, vol = -11, 0, 0.95      # 紧张：放慢一点、稳住语气，别刺激
+    elif e in _TTS_STYLE_BRIGHT:
+        rate, pitch, vol = -5, 3, 1.0        # 轻快：稍快、略上扬
+    else:
+        rate, pitch, vol = _TTS_DEFAULT_STYLE
+    rate = int(round(rate + random.uniform(-1.5, 1.5)))
+    pitch = int(round(pitch + random.uniform(-1, 1)))
+    return rate, pitch, vol
 
 
-def _tts_split_sentences(text, max_len=30):
-    """拆成朗读短句：按标点切分；超长句再按逗号二分，避免一口气念完显得机械"""
-    import re
-    parts = re.split(r"(?<=[。！？!?；;…])\s*", text)
-    parts = [p.strip() for p in parts if p.strip()]
+def _tts_style(emotion=""):
+    """(rate, pitch, volume) 的字符串版，给浏览器降级朗读用。"""
+    rate, pitch, vol = _tts_style_num(emotion)
+    return f"{rate:+d}%", f"{pitch:+d}Hz", vol
+
+
+def _tts_synthesize(text, rate="-6%", pitch="+2Hz", volume=1.0):
+    """edge-tts 合成 mp3 字节流：最多 4 次重试，全失败返回 None（由调用方降级）。"""
+    import asyncio
+    ck = (rate, pitch, volume, text[:200])
+    hit = _TTS_CACHE.get(ck)
+    if hit:
+        return hit
+    vol_arg = f"{int(round((volume - 1.0) * 100)):+d}%"
+
+    async def _run():
+        import edge_tts
+        buf = bytearray()
+        comm = edge_tts.Communicate(text, _TTS_VOICE, rate=rate, pitch=pitch, volume=vol_arg,
+                                    connect_timeout=5, receive_timeout=25)
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio":
+                buf.extend(chunk["data"])
+        return bytes(buf)
+
+    for i in range(4):
+        try:
+            data = asyncio.run(_run())
+        except Exception as e:
+            print(f"[tts] edge-tts 第{i + 1}次失败: {type(e).__name__}: {e}")
+            data = b""
+        if data and len(data) > _TTS_MIN_BYTES:
+            if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+                _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+            _TTS_CACHE[ck] = data
+            return data
+        time.sleep(0.3 * (i + 1))
+    return None
+
+
+# ==================== 停顿怎么造出来的（重点） ====================
+# edge-tts 的接口只吃纯文本，rate/pitch/volume 之外没有任何 SSML 入口。实测两条硬结论：
+#   1) 传 "<break time='500ms'/>" 会被转义后**原样念出来**：同一句话 9216 字节 → 25776 字节；
+#   2) "我在呢" 与 "我在呢。" 输出字节数完全一致（都是 9216，64 帧），且首尾没有一帧静音
+#      → 句末根本不带停顿，这就是"念经感"的物理来源。
+# 结论：停顿只能在音频层造——按句合成，然后在句与句之间插入真正的静音帧，再拼成一条 mp3。
+# edge-tts 输出固定是 MPEG-2 Layer III / 24kHz / 单声道 / 48kbps / 144 字节一帧（24ms）。
+_MP3_FRAME_MS = 24.0
+
+
+def _mp3_first_frame(data):
+    """解出 mp3 第一帧：返回 (起始偏移, 帧长, 4字节帧头, 每帧毫秒)；格式不认识就返回 None。"""
+    idx = data.find(b"\xff")
+    if idx < 0 or idx + 4 > len(data):
+        return None
+    h = data[idx:idx + 4]
+    if (h[1] & 0xE0) != 0xE0:
+        return None
+    ver = (h[1] >> 3) & 0x03          # 10 = MPEG-2
+    layer = (h[1] >> 1) & 0x03        # 01 = Layer III
+    prot = h[1] & 0x01                # 1 = 无 CRC 校验（帧头 4 字节）
+    br_i = (h[2] >> 4) & 0x0F
+    sr_i = (h[2] >> 2) & 0x03
+    pad = (h[2] >> 1) & 0x01
+    if ver != 2 or layer != 1 or prot != 1 or pad != 0:
+        return None
+    br_tab = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+    sr_tab = (22050, 24000, 16000, 0)
+    kbps, sr = br_tab[br_i], sr_tab[sr_i]
+    if not kbps or not sr:
+        return None
+    flen = 72 * kbps * 1000 // sr            # MPEG-2 Layer III：576 采样/帧
+    return idx, flen, h, 576.0 / sr * 1000.0
+
+
+def _mp3_silence(ms, head, flen):
+    """生成 ms 毫秒的纯静音帧：帧头照抄、负载全零（Layer III 里 part2_3_length=0 即解码为静音）。"""
+    n = max(1, int(round(float(ms) / _MP3_FRAME_MS)))
+    return (head + b"\x00" * (flen - 4)) * n
+
+
+# 标点 → 停顿毫秒。问号停得久一点（像在等你回答），感叹号短促，省略号最长。
+_TTS_BREAK_MS = {"。": 380, "！": 300, "？": 460, "；": 300, "…": 520, ",": 200, "，": 200}
+_TTS_SENT_END = "。！？!?…；;"
+
+
+def _tts_split(text):
+    """把一段话切成"一口气"的小段，返回 [(片段, 后面停多少毫秒)]。
+
+    只按句末/分号/省略号切；整段没有这些时才在逗号处切成两段，避免碎成念单词。
+    """
+    if not text:
+        return []
+    raw = re.findall(r"[^%s]*[%s]*" % (re.escape(_TTS_SENT_END), re.escape(_TTS_SENT_END)), text)
+    parts = [p.strip() for p in raw if p and re.search(r"[0-9A-Za-z\u4e00-\u9fff]", p)]
+    if not parts:
+        return []
+    merged = []
+    for p in parts:      # 只有两个字以内的（"嗯。""好呀。"）才并进前一句，别把停顿切碎
+        if merged and len(re.sub(r"[^\w\u4e00-\u9fff]", "", p)) < 3:
+            merged[-1] = merged[-1] + p
+        else:
+            merged.append(p)
+    if len(merged) == 1 and len(merged[0]) > 26:      # 一口气太长就喘一口
+        cut = max(merged[0].find("，"), merged[0].find("、"))
+        if 8 < cut < len(merged[0]) - 6:
+            merged = [merged[0][:cut + 1], merged[0][cut + 1:]]
     out = []
-    for p in parts:
-        while len(p) > max_len:
-            cut = p.rfind("，", 0, max_len)
-            if cut <= 5:
-                cut = max_len
-            out.append(p[:cut].strip("，").strip())
-            p = p[cut:].lstrip("，").strip()
-        if p:
-            out.append(p)
+    for p in merged:
+        ms = 380
+        for ch in reversed(p):
+            if ch in _TTS_BREAK_MS:
+                ms = _TTS_BREAK_MS[ch]
+                break
+        out.append((p, ms))
     return out
 
 
-def _local_tts_wav_b64(text):
-    """服务端"真人感"合成 WAV → base64（Yaoyao 女声，离线，无网络依赖）
-    仿真人技巧：
-    - 按句拆分逐句合成，句间插入 400ms 呼吸停顿（真人说话会换气）
-    - 每句语速随机浮动 ±6（真人不会每句话语速完全一致）
-    - 末句语速放慢（语气放缓收尾，像倾听型陪伴者）
-    - pyttsx3 必须在独立子线程运行（主线程 COM 卡死）"""
-    import threading
-
-    result = {"b64": "", "err": ""}
-
-    def _worker():
-        paths = []
-        eng = None
-        try:
-            import pyttsx3
-            import base64 as _b64
-            import tempfile, os as _os
-            import wave, random
+def _tts_seg_opts(rate_i, pitch_i, vol, index, total, seg):
+    """单句的语速/音调微调：开场放缓、问句上扬、收尾别戛然而止 —— 这是"起伏"的来源。"""
+    r, p = rate_i, pitch_i
+    if index == 0 and total > 1:
+        r -= 2
+        p -= 1
+    if "？" in seg or "?" in seg:
+        r += 1
+        p += 3                    # 问句抬起来，才像真的在问你
+    elif index == total - 1 and total > 1:
+        r -= 2                    # 最后一句慢下来，温一点
+    return f"{max(-22, min(6, r)):+d}%", f"{max(-8, min(9, p)):+d}Hz", vol
 
 
-            sents = _tts_split_sentences(text)
-            if not sents:
-                sents = [text]
-            n = len(sents)
-            for i, s in enumerate(sents):
-                if i == n - 1 and n > 1:
-                    rate = 138  # 末句放缓，温柔收尾
-                else:
-                    rate = 150 + random.randint(-6, 6)  # 语速轻微浮动，避免机械等速
-                # pyttsx3 同线程内多引擎 init/runAndWait 会 COM 卡死 → 每句独立子线程
-                fd, path = tempfile.mkstemp(suffix=".wav")
-                _os.close(fd)
-                _ok = []
+def _tts_synthesize_natural(text, emotion=""):
+    """有呼吸的整段合成：按句并行合成 → 句间插真静音 → 拼成一条 mp3。
 
-                def _one_sent(_s=s, _p=path, _r=rate, _ok=_ok):
-                    try:
-                        import pyttsx3
-                        seng = pyttsx3.init()
-                        try:
-                            _picked = False
-                            for v in seng.getProperty("voices"):
-                                if "Yaoyao" in v.name:
-                                    seng.setProperty("voice", v.id)
-                                    _picked = True
-                                    break
-                            if not _picked:
-                                for v in seng.getProperty("voices"):
-                                    if "Huihui" in v.name or "Chinese" in v.name or "zh" in str(getattr(v, "id", "")).lower():
-                                        seng.setProperty("voice", v.id)
-                                        break
-                            seng.setProperty("volume", 1.0)
-                            seng.setProperty("rate", _r)
-                            seng.save_to_file(_s, _p)
-                            seng.runAndWait()
-                        finally:
-                            try:
-                                seng.stop()
-                            except Exception:
-                                pass
-                        _ok.append(1)
-                    except Exception:
-                        pass
+    任何一步不符合预期（帧格式不一致、某句合成失败）都返回 None，由调用方退回整段一次合成，
+    宁可少一点起伏，也不能放出坏音频。
+    """
+    segs = _tts_split(text)
+    if not segs:
+        return None
+    rate_i, pitch_i, vol = _tts_style_num(emotion)
+    jobs = []
+    for i, (seg, ms) in enumerate(segs):
+        r, p, v = _tts_seg_opts(rate_i, pitch_i, vol, i, len(segs), seg)
+        jobs.append((seg, r, p, v, ms))
 
-                _st = threading.Thread(target=_one_sent, daemon=True)
-                _st.start()
-                _st.join(timeout=10)
-                if _ok and _os.path.getsize(path) > 44:
-                    paths.append(path)
-                else:
-                    try:
-                        _os.remove(path)
-                    except OSError:
-                        pass
-
-            if not paths:
-                result["err"] = "no_audio"
-                return
-
-            # 拼接：句间插入呼吸静音
-            params = None
-            frames = []
-            for p in paths:
-                with wave.open(p, "rb") as w:
-                    if params is None:
-                        params = w.getparams()
-                    frames.append(w.readframes(w.getnframes()))
-            silence = b"\x00" * int(params.framerate * params.sampwidth * 0.4)  # 400ms 换气
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as w:
-                w.setparams(params)
-                for i, fr in enumerate(frames):
-                    w.writeframes(fr)
-                    if i < len(frames) - 1:
-                        w.writeframes(silence)
-            result["b64"] = _b64.b64encode(buf.getvalue()).decode("ascii")
-        except Exception as e:
-            result["err"] = repr(e)
-        finally:
-            import os as _os
-            if eng:
+    pieces = [None] * len(jobs)
+    if len(jobs) == 1:
+        seg, r, p, v, _ms = jobs[0]
+        pieces[0] = _tts_synthesize(seg, rate=r, pitch=p, volume=v)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:   # 并行，别把延迟叠成 N 倍
+            futs = [pool.submit(_tts_synthesize, j[0], j[1], j[2], j[3]) for j in jobs]
+            for k, fu in enumerate(futs):
                 try:
-                    eng.stop()
-                except Exception:
-                    pass
-            for p in paths:
-                try:
-                    _os.remove(p)
-                except OSError:
-                    pass
+                    pieces[k] = fu.result()
+                except Exception as e:
+                    print(f"[tts] 第{k + 1}句合成异常: {type(e).__name__}")
+    if any(not x for x in pieces):
+        # 一次并行请求偶尔会被网络掐掉，缺口句子再单独补一次（串行、单连接），成功率明显高
+        missing = [k for k, x in enumerate(pieces) if not x]
+        print("[tts] %d 句缺口，串行补一次" % len(missing))
+        for k in missing:
+            seg, r, p, v, _ms = jobs[k]
+            pieces[k] = _tts_synthesize(seg, rate=r, pitch=p, volume=v)
+            if not pieces[k]:
+                time.sleep(0.4)
+    if any(not x for x in pieces):
+        print("[tts] 分句合成有缺口，退回整段合成")
+        return None
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout=25)  # 逐句合成较慢，放宽到25秒
-    if not result["b64"] and not result["err"]:
-        result["err"] = "timeout(25s)"
-    return result["b64"], result["err"]
+    first = _mp3_first_frame(pieces[0])
+    if not first:
+        print("[tts] 首帧格式不认识，放弃插停顿")
+        return None
+    off, flen, head, _fms = first
+    body = []
+    for x in pieces:
+        f = _mp3_first_frame(x)
+        if not f or f[1] != flen or f[2] != head or len(x[off:]) % flen:
+            print("[tts] 分句帧参数不一致，放弃拼接")
+            return None
+        body.append(x[off:])
 
-
-async def generate_audio(text, voice="zh-CN-XiaoxiaoNeural"):
-    """edge-tts 云端神经网络合成：返回 mp3 bytes（纯内存处理，不写临时文件）
-    晓晓（XiaoxiaoNeural）是微软最自然的中文女声之一，极具真人感。"""
-    communicate = edge_tts.Communicate(text, voice)
-    audio_data = b""
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio_data += chunk["data"]
-    return audio_data
-
-
-def auto_speak(text):
-    """语音播报主入口：
-    - 播放前先强制清空旧语音（speechSynthesis 队列 + 暂停所有已渲染的 stAudio），
-      彻底防止上一条回复还在播/多实例叠加造成"重音/回音/机械重读"
-    - 主通道：edge-tts 晓晓神经网络女声（真人感强），传入整段完整文本一次性合成
-      （绝不碎片化合成，保证语流连贯平滑），asyncio.run 同步等待 bytes，
-      st.audio(format="audio/mp3", autoplay=True) 直接自动播放
-    - 兜底：edge-tts 网络/服务失败时，退回本地 Yaoyao 逐句合成 WAV（保证有声音）
-    - 空文本/None 直接返回不朗读（防止页面刷新时空读）"""
-    if text is None:
-        return
-    text = _tts_clean(text)
-    if not text:
-        return
-    # 【关键】每次播放新语音前，先终止一切在播/排队中的旧语音（防重叠回音）
-    _cancel_previous_tts()
-    # 主通道：edge-tts 云端晓晓（实测网络间歇性重置，失败是秒级报错，多重试几把代价小）
-    for _attempt in range(4):
-        try:
-            audio_bytes = asyncio.run(generate_audio(text))
-            if audio_bytes:
-                _play_silent(audio_bytes, "audio/mp3")
-                return
-        except Exception:
-            continue  # 失败重试；仍失败则走本地兜底
-    # 兜底：Windows 本地 Yaoyao 逐句合成 WAV（离线）
-    _wav_b64, _err = _local_tts_wav_b64(text)
-    if not _wav_b64:
-        st.toast(f"🔊 语音合成失败: {_err or '未知错误'}", icon="⚠️")
-        return
-    _play_silent(base64.b64decode(_wav_b64), "audio/wav")
+    out = bytearray(_mp3_silence(120, head, flen))          # 开口前先吸一口气
+    for i, data in enumerate(body):
+        out.extend(data)
+        out.extend(_mp3_silence(jobs[i][4] if i < len(body) - 1 else 80, head, flen))
+    return bytes(out)
 
 
-def _cancel_previous_tts():
-    """播放新语音前强制清空旧的播放通道，防止声音叠加（重音/回音）：
-    1. 浏览器 speechSynthesis 队列 cancel()（若历史上残留 utterance 会叠加）
-    2. 页面上所有已渲染的 stAudio（TTS 播放器）立即 pause + 归零——
-       上一条回复的音频即使还在播也会被当场掐断，绝不与新语音重叠"""
-    import streamlit.components.v1 as components
-    components.html(
-        """
+# 注入父文档的隐形播放器脚本：@@B64@@ 替换成 base64 音频
+_TTS_AUDIO_JS = """
+<div style="display:none;" data-nonce="@@NONCE@@"></div>
 <script>
 (function () {
-    var w = window.parent;
-    // 1) 清空浏览器原生语音队列（防残留 utterance 叠加）
-    try { if (w.speechSynthesis) w.speechSynthesis.cancel(); } catch (e) {}
-    // 2) 暂停并归零所有已渲染的 TTS stAudio 播放器
+    var host = window.parent || window;
+    var doc = host.document;
+    var SRC = "data:audio/mpeg;base64,@@B64@@";
+
+    // ① 强行打断上一句：先让它彻底闭嘴，再交给新的 audio（同一 tick，不可能重叠）
     try {
-        var audios = w.document.querySelectorAll('audio');
-        for (var i = 0; i < audios.length; i++) {
-            var a = audios[i];
-            try { a.pause(); a.currentTime = 0; } catch (e) {}
+        var prev = host.__catAudio;
+        if (prev) {
+            try { prev.pause(); } catch (e) {}
+            try { prev.currentTime = 0; } catch (e) {}
+            try { prev.removeAttribute('src'); prev.load(); } catch (e) {}
+            try { if (prev.parentNode) { prev.parentNode.removeChild(prev); } } catch (e) {}
+            host.__catAudio = null;
         }
     } catch (e) {}
+    try {   // 兜底：清掉历史上可能残留的同类节点（比如刷新前留下的）
+        var olds = doc.querySelectorAll('audio.cat-tts-inline');
+        for (var i = 0; i < olds.length; i++) {
+            try { olds[i].pause(); olds[i].removeAttribute('src'); olds[i].load(); } catch (e) {}
+            try { if (olds[i].parentNode) { olds[i].parentNode.removeChild(olds[i]); } } catch (e) {}
+        }
+    } catch (e) {}
+
+    // ② 隐形播放器：无 controls 属性、1px、移出可视区 → 页面上看不到任何音频控件
+    var a = doc.createElement('audio');
+    a.className = 'cat-tts-inline';
+    a.id = 'cat-tts-audio';
+    a.autoplay = true;
+    a.preload = 'auto';
+    a.setAttribute('playsinline', '');
+    a.style.cssText = 'position:fixed!important;left:-9999px!important;bottom:-9999px!important;'
+        + 'width:1px!important;height:1px!important;opacity:0!important;'
+        + 'pointer-events:none!important;border:0!important;margin:0!important;padding:0!important;';
+    a.src = SRC;
+    doc.body.appendChild(a);
+    host.__catAudio = a;
+
+    a.addEventListener('playing', function () { console.log('[cat-tts] 开始播放'); });
+    a.addEventListener('error', function () { console.warn('[cat-tts] 音频加载/解码失败'); });
+    a.addEventListener('ended', function () {
+        try { if (host.__catAudio === a) { host.__catAudio = null; } } catch (e) {}
+    });
+
+    var p = a.play();
+    if (p && p.catch) {
+        p.catch(function (err) {
+            console.warn('[cat-tts] 自动播放被拦: ' + (err && err.name));
+            if (host.__catUnlockBound) { return; }
+            host.__catUnlockBound = true;
+            var unlock = function () {   // 等用户下一次点击/按键补播，仍然零控件
+                try { if (host.__catAudio === a) { a.play(); } } catch (e) {}
+                doc.removeEventListener('pointerdown', unlock, true);
+                doc.removeEventListener('keydown', unlock, true);
+            };
+            doc.addEventListener('pointerdown', unlock, true);
+            doc.addEventListener('keydown', unlock, true);
+        });
+    }
 })();
 </script>
-""",
-        height=0,
-    )
+"""
+_TTS_CORE_JS = """
+(function (host) {
+    if (!host || !host.speechSynthesis) { return; }
+    var synth = host.speechSynthesis;
+    var U = host.SpeechSynthesisUtterance;
+    if (!U) { return; }
+    if (host.__catTTS && host.__catTTS.__v === 3) { return; }   // 只装一次（v3：整段入队）
 
+    var S = {
+        __v: 3,
+        token: '',
+        job: null,
 
-def _play_silent(audio_bytes, fmt):
-    """渲染 TTS 音频：autoplay=True（Streamlit 官方自动播放通道，实测可靠出声；
-    不能用 iframe JS 调 play()——会被 Chrome 自动播放策略静默拦截，之前踩过坑）。
-    隐藏方式：JS 认领"页面上最后一个未标记的 stAudio"，连同其容器一起移出视口
-    （position:fixed 屏幕外，元素仍处于已渲染状态，autoplay 不受影响；每个 iframe 只认领一个）。"""
-    import streamlit.components.v1 as components
-    st.audio(audio_bytes, format=fmt, autoplay=True)
-    components.html(
-        """
+        pick: function (u) {
+            // 同是 zh-CN，音色差距极大：Chrome 默认可能挑到最机械的那个。
+            // 这里按名字打分，优先 Edge 的在线自然音色（晓晓等），其次常见的中文音色，
+            // 明确避开 eSpeak 这类机器腔。
+            try {
+                var vs = synth.getVoices() || [];
+                if (!vs.length) { return; }
+                var zh = [];
+                for (var i = 0; i < vs.length; i++) {
+                    var lang = (vs[i].lang || '').toLowerCase().replace('_', '-');
+                    if (lang.indexOf('zh') === 0) { zh.push(vs[i]); }
+                }
+                if (!zh.length) { return; }
+                var best = null, bestScore = -99;
+                for (var j = 0; j < zh.length; j++) {
+                    var n = zh[j].name || '';
+                    var s = 0;
+                    if (/xiaoxiao|xiaoyi|xiaomo|xiaoxuan|yunxi|yunyang|xiaobei|xiaoni|natural|online/i.test(n)) { s += 10; }
+                    if (/huihui|yaoyao|kangkang|tingting|meijia|sinji|yating|google/i.test(n)) { s += 5; }
+                    if (/espeak|compact|robot/i.test(n)) { s -= 10; }
+                    if ((zh[j].lang || '').toLowerCase().indexOf('cn') > 0) { s += 2; }
+                    if (!zh[j].localService) { s += 1; }
+                    console.log('[cat-voice] 候选 ' + n + ' (' + zh[j].lang + ') 分数=' + s);
+                    if (s > bestScore) { bestScore = s; best = zh[j]; }
+                }
+                u.voice = best || zh[0];
+                u.lang = u.voice.lang || 'zh-CN';
+            } catch (e) {}
+        },
+
+        say: function (token, text, opts) {
+            var o = opts || {};
+            var parts = o.parts;
+            if (!parts || !parts.length) { parts = [{ t: text || '', gap: 0 }]; }
+            if (!text && !parts.length) { return; }
+            if (this.token === token) { return; }        // 同一 token 被重复执行：不重读
+            this.token = token;
+            if (this.job && this.job.timer) { host.clearTimeout(this.job.timer); }
+            if (this.job && this.job.watch) { host.clearTimeout(this.job.watch); }
+
+            var self = this;
+            var job = { text: text || parts[0].t, parts: parts, finished: 0, started: false,
+                        opts: o, attempt: 0, timer: null, watch: null };
+            this.job = job;
+
+            var busy = false;
+            try { busy = !!(synth.speaking || synth.pending); } catch (e) {}
+            try { if (host.__catAudio) { host.__catAudio.pause(); host.__catAudio.currentTime = 0; } } catch (e) {}
+            try { synth.cancel(); } catch (e) {}         // 每条新回复先清空旧队列（写死）
+            if (!busy) {
+                // 本来就没在说话：不用等 cancel 的收尾窗口，立刻开口（0 延迟的关键）
+                self._speak(job);
+                return;
+            }
+            // Chrome 的 cancel 是异步收尾的，紧跟 speak 会被静默丢弃 → 必须隔开
+            job.timer = host.setTimeout(function () { self._speak(job); }, 260);
+        },
+
+        // 整段一次排进队列：一次 for 循环把每句都 speak 出去，浏览器自己紧挨着连读。
+        // 这样句间只有标点本身的自然停顿，没有定时器留白，也就不会"每句卡一下"。
+        // 每句都 ≤50 字，绕开 Chrome 单条 15 秒的掐断；万一队列中途哑了，
+        // 看门狗会从 job.finished（断点）续读，绝不从头再来。
+        _speak: function (job) {
+            if (job.timer) { host.clearTimeout(job.timer); job.timer = null; }
+            if (job.watch) { host.clearTimeout(job.watch); job.watch = null; }
+            if (job !== this.job) { return; }             // 已被更新的请求取代
+
+            var self = this;
+            var o = job.opts || {};
+            var from = job.finished || 0;
+            if (from >= job.parts.length) { return; }
+            try { if (synth.paused) { synth.resume(); } } catch (e) {}
+
+            for (var i = from; i < job.parts.length; i++) {
+                (function (idx) {
+                    var part = job.parts[idx];
+                    if (!part || !part.t) { return; }
+                    var u = new U(part.t);
+                    u.lang = 'zh-CN';
+                    u.rate = (typeof o.rate === 'number') ? o.rate : 0.87;      // 情绪化语速
+                    u.pitch = (typeof o.pitch === 'number') ? o.pitch : 1.05;   // 情绪化音调
+                    u.volume = (typeof o.volume === 'number') ? o.volume : 1.0;
+                    self.pick(u);
+
+                    u.onstart = function () {
+                        job.started = true;
+                        console.log('[cat-voice] onstart ' + (idx + 1) + '/' + job.parts.length);
+                    };
+                    u.onend = function () {
+                        if (idx + 1 > job.finished) { job.finished = idx + 1; }
+                        if (job.finished >= job.parts.length) {
+                            if (job.watch) { host.clearTimeout(job.watch); job.watch = null; }
+                            console.log('[cat-voice] 全段读完（' + job.parts.length + ' 句）');
+                        } else {
+                            self._arm(job);               // 还在读，重新挂一次看门狗
+                        }
+                    };
+                    u.onerror = function (e) {
+                        // 单句出错别把后面全堵死：记一句"跳过"，继续排下一句
+                        console.warn('[cat-voice] onerror: ' + (e && e.error));
+                        if (idx + 1 > job.finished) { job.finished = idx + 1; }
+                    };
+                    try { synth.speak(u); } catch (e) { console.warn('[cat-voice] speak 抛错: ' + e); }
+                })(i);
+            }
+            console.log('[cat-voice] 入队 ' + (job.parts.length - from) + ' 句（从第 '
+                        + (from + 1) + ' 句起），共 ' + (job.text || '').length + ' 字');
+            self._arm(job);
+
+            if (job.started) { return; }                  // 续读时已经出过声，不用再等首句校验
+
+            // 首句兜底：cancel 之后紧跟的 speak 会被 Chrome 静默丢弃，420ms 后复核
+            job.timer = host.setTimeout(function () {
+                job.timer = null;
+                if (job !== self.job) { return; }
+                var busy = false;
+                try { busy = synth.speaking || synth.pending; } catch (e) {}
+                if (job.started || busy) { return; }
+                job.attempt += 1;
+                if (job.attempt >= 3) {
+                    // 三次都没出声，多半是浏览器把"没有用户手势的自动朗读"拦了。
+                    // 不放弃：挂一次性监听，等学生下一次点击/敲键时把整段补读出来。
+                    console.warn('[cat-voice] 3 次尝试都没出声，改为等待用户手势后补读');
+                    if (!job.unlock) {
+                        var unlock = function () {
+                            try {
+                                host.document.removeEventListener('pointerdown', unlock, true);
+                                host.document.removeEventListener('keydown', unlock, true);
+                            } catch (e) {}
+                            if (job !== self.job) { return; }
+                            job.attempt = 0;
+                            job.finished = 0;
+                            self._speak(job);
+                        };
+                        job.unlock = unlock;
+                        try {
+                            host.document.addEventListener('pointerdown', unlock, true);
+                            host.document.addEventListener('keydown', unlock, true);
+                        } catch (e) {}
+                    }
+                    return;
+                }
+                // 只抖动 resume/pause，绝不 cancel（cancel 会把刚排队的新句一起清掉）
+                try { synth.resume(); } catch (e) {}
+                try { synth.pause(); } catch (e) {}
+                try { synth.resume(); } catch (e) {}
+                job.timer = host.setTimeout(function () { self._speak(job); }, 220 * job.attempt);
+            }, 420);
+        },
+
+        // 看门狗：不推进节奏，只负责"队列哑了就把剩下的接上"。
+        // 之前"读到一半突然停"就是 Chrome 把队列悄悄清了、又没人管。
+        _arm: function (job) {
+            if (job.watch) { host.clearTimeout(job.watch); }
+            var self = this;
+            job.watch = host.setTimeout(function () {
+                job.watch = null;
+                if (job !== self.job) { return; }
+                if (job.finished >= job.parts.length) { return; }
+                var paused = false, busy = false;
+                try { paused = !!synth.paused; busy = !!(synth.speaking || synth.pending); } catch (e) {}
+                if (paused) { try { synth.resume(); } catch (e) {} }
+                if (busy && !paused) { self._arm(job); return; }   // 还在说话，继续盯着
+                console.warn('[cat-voice] 队列中断，从第 ' + (job.finished + 1) + ' 句续读');
+                self._speak(job);
+            }, 2500);
+        },
+
+        stop: function (token) {
+            this.token = token;
+            if (this.job && this.job.timer) { host.clearTimeout(this.job.timer); }
+            if (this.job && this.job.watch) { host.clearTimeout(this.job.watch); }
+            this.job = null;
+            try { synth.cancel(); } catch (e) {}
+            try { synth.resume(); } catch (e) {}
+        }
+    };
+
+    host.__catTTS = S;
+    try { synth.getVoices(); } catch (e) {}
+    try { synth.onvoiceschanged = function () { try { synth.getVoices(); } catch (e) {} }; } catch (e) {}
+})
+"""
+
+_TTS_JS = """
 <script>
 (function () {
-    var doc = window.parent.document;
-    var all = doc.querySelectorAll('[data-testid="stAudio"]');
-    var el = null;
-    for (var i = all.length - 1; i >= 0; i--) {
-        if (!all[i].hasAttribute("data-tts-hidden")) { el = all[i]; break; }
+    var host = window.parent || window;
+    var CORE = @@CORE@@;      // 引擎内核源码（字符串），注入父页面后在其 realm 里执行
+
+    try {
+        var doc = host.document;
+        // 内核版本变了（v2 分句定时器 → v3 整段入队）就把旧内核摘掉重装，
+        // 否则热重载后页面里还跑着老引擎，问就是"改了没效果"。
+        var need = !(host.__catTTS && host.__catTTS.__v === 3);
+        var old = doc && doc.getElementById('cat-tts-core');
+        if (need && old && old.parentNode) { old.parentNode.removeChild(old); }
+        if (need && doc) {
+            var s = doc.createElement('script');
+            s.id = 'cat-tts-core';
+            s.textContent = '(' + CORE + ')(window);';
+            (doc.head || doc.documentElement).appendChild(s);
+        }
+    } catch (e) {
+        console.warn('[cat-voice] 注入父页面失败，退化为 iframe 内执行: ' + e);
     }
-    if (!el) return;
-    el.setAttribute("data-tts-hidden", "1");
-    var box = el.parentElement || el;
-    [el, box].forEach(function (n) {
-        n.style.position = "fixed";
-        n.style.left = "-9999px";
-        n.style.bottom = "0";
-        n.style.width = "1px";
-        n.style.height = "1px";
-        n.style.margin = "0";
-        n.style.padding = "0";
-        n.style.overflow = "hidden";
-        n.style.border = "none";
-        n.style.opacity = "0";
-        n.style.pointerEvents = "none";
-    });
+
+    if (!host.__catTTS) {     // 注入被拦时退化为 iframe realm（比"完全没声"好）
+        try { new Function('return ' + CORE)()(host); } catch (e) { console.warn('[cat-voice] 内核执行失败: ' + e); }
+    }
+
+    if (!host.__catTTS) { console.warn('[cat-voice] 引擎未就绪，本次不朗读'); return; }
+    host.__catTTS.say("@@TOKEN@@", @@TEXT@@, @@OPTS@@);
 })();
 </script>
-""",
-        height=0,
+"""
+
+# components.html 是否支持 key 参数（旧版不支持，靠 HTML 内嵌 token 也能强制刷新）
+_HTML_KEY_SUPPORTED = None
+
+
+def _components_html_with_key(html, key, height=1):
+    """渲染 components.html：新版本 streamlit 带上唯一 key；旧版本只用 HTML 内的唯一 token。"""
+    global _HTML_KEY_SUPPORTED
+    if _HTML_KEY_SUPPORTED is None:
+        try:
+            import inspect
+            _HTML_KEY_SUPPORTED = "key" in inspect.signature(components.html).parameters
+        except Exception:
+            _HTML_KEY_SUPPORTED = False
+    if _HTML_KEY_SUPPORTED:
+        try:
+            return components.html(html, height=height, key=key)
+        except TypeError:
+            _HTML_KEY_SUPPORTED = False
+    return components.html(html, height=height)
+
+
+# ==================== 送进 TTS 之前的强制清洗 ====================
+# 页面上 st.markdown 照原样显示（保留括号，用户看得到画面感），
+# 但朗读的文本必须先过这个函数：所有括号连同里面的动作描写一律不念。
+# 括号段不是直接删空，而是换成一个"；"（句读停顿）——
+# 否则"我在呢（轻轻蹭蹭你）别急"会黏成"我在呢别急"，听感更怪。
+_BRACKET_RE = re.compile(r"[（(【\[〔][^）)】\]〕]{0,200}[）)】\]〕]")
+_LONE_BRACKET_RE = re.compile(r"[（(【\[〔）)】\]〕]")
+
+
+def _bracket_repl(m):
+    """括号段 → 停顿；但括号里如果装着电话号码（比如心理热线），号码必须留下。"""
+    inner = m.group(0)[1:-1]
+    nums = re.findall(r"\d[\d\s-]{4,}\d", inner)
+    if nums:
+        return "，" + re.sub(r"\s*-\s*", " ", nums[0]) + "，"
+    return "；"
+
+
+def clean_text_for_tts(text):
+    """TTS 专用清洗：删掉所有括号及其内容（含【】[]〔〕），再收拾多余空格。"""
+    if not text:
+        return ""
+    text = _BRACKET_RE.sub(_bracket_repl, str(text))
+    text = _LONE_BRACKET_RE.sub("", text)          # 没闭合的残括号也别念成"左括号"
+    text = re.sub(r"[ \t\u3000]{2,}", " ", text)
+    text = re.sub(r"[；;]{2,}", "；", text)
+    text = re.sub(r"[，,]\s*[；]\s*[，,]", "；", text)
+    return text.strip()
+
+
+def _clean_for_tts(text):
+    """TTS 全流程清洗：括号动作 → emoji/markdown → 读法规范化，只留"该被念出来的字"。"""
+    _DIGIT_CN = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
+                 "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"}
+    if text is None:
+        return ""
+    text = re.sub(
+        r"[\U0001F000-\U0001FAFF\U00002700-\U000027BF\U00002600-\U000026FF"
+        r"\U0001F900-\U0001F9FF\U0001F1E6-\U0001F1FF✀-➿]",
+        " ", str(text),
     )
+    # Emoji 的"零件"也要清：变体选择符 / 零宽连接符 / 键帽 残留下来，
+    # 有些引擎（尤其 espeak 系）会在这些不可见字符上卡半拍，听起来像莫名停顿。
+    text = re.sub(r"[\uFE0F\uFE0E\u200D\u20E3\u2600-\u27BF]", " ", text)
+    text = re.sub(r"```[\s\S]*?```", " ", text)            # 代码块不念
+    text = re.sub(r"`([^`]*)`", r"\1", text)               # 行内代码只念内容
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)   # markdown 链接只念文字
+    text = clean_text_for_tts(text)                        # 括号 + 里面的动作描写：一律不念
+    text = re.sub(r"(?m)^\s*[-*+•]\s+", "；", text)         # 列表符号 → 停顿，不念"减号"
+    text = re.sub(r"\*\*|__|~~", "", text)                 # 加粗/斜体/删除线标记
+    text = re.sub(r"[#>*`~|_]", " ", text)
+    # 号码类（≥7 位、用横杠分段，比如热线 400-161-9995）先单独处理：横杠换空格，
+    # 否则会被下一条规则念成"四百到一百六十一到九九九五"，求助时听不出号码。
+    text = re.sub(r"(?<!\d)(\d[\d\s-]{5,}\d)(?!\d)",
+                  lambda m: re.sub(r"\s*-\s*", " ", m.group(1)), text)
+    text = re.sub(r"(\d)\s*[-~]\s*(\d)", r"\1 到 \2", text)  # "3-5" 别念成"三减五"
+    text = re.sub(r"(?<![0-9A-Za-z])[-]{1,}|[-]{1,}(?![0-9A-Za-z])", " ", text)   # 残留横杠
+    # 三位以上的数字串逐位念（400 161 9995 → 四零零 一六一 九九九五），
+    # 否则浏览器会念成"四百 一百六十一 九千九百九十五"，求助时根本听不出号码。
+    text = re.sub(r"\d{3,}",
+                  lambda m: "".join(_DIGIT_CN.get(ch, ch) for ch in m.group(0)), text)
+    text = re.sub(r"[—–]{1,}", "，", text)                   # 破折号换成停顿，别念"破折号"
+    text = re.sub(r"[“”\"‘’]", "", text)                    # 引号不念
+    text = re.sub(r"[。，、]\s*[；]+", "。", text)            # "动作。；" 这种叠出来的双停顿收一下
+    text = re.sub(r"[；]+\s*[。]+", "。", text)              # 动作在句末时会叠出 "；。"
+    text = re.sub(r"[；]+\s*[，、]+", "；", text)
+    text = re.sub(r"[，]\s*[；]+", "；", text)
+    # 换行一律当空格：换行当句号会凭空多出一整句的停顿，听着像卡带
+    text = re.sub(r"[\r\n]+", " ", text)
+    text = re.sub(r"[，,]{2,}", "，", text)
+    text = re.sub(r"[。．]{2,}", "。", text)
+    text = re.sub(r"[…]{2,}\s*[。]+", "……", text)            # "…… 。" 这种叠出来的双停顿收一下
+    text = re.sub(r"[；;]{2,}", "；", text)
+    # 连标点：　。。 ，， ！。 ？！ …… 混着来的时候各留一个，别让引擎一个标点顿一下
+    text = re.sub(r"([，。！？、；：!?;:,])\1+", r"\1", text)
+    text = re.sub(r"[！!？?]+[。.]+", "。", text)
+    text = re.sub(r"[。.]+[，,、]+", "。", text)
+    text = re.sub(r"[！!？?、，,]{2,}", lambda m: m.group(0)[0], text)
+    text = re.sub(r"。[，、]+", "。", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip(" ，。、；:")
 
 
-# （write_stream_and_speak 流式逐句播放已移除：多段音频节拍误差会重叠造成重音/回音，
-#  现改为整段生成完毕后一次性合成朗读，见 auto_speak）
+# 浏览器原生朗读的语气档位（SpeechSynthesis 的 rate/pitch 是倍数，不是 %/Hz）
+# 默认 0.87 / 1.05：慢一点、略亮一点，听着温柔、不像播报。
+_VOICE_STYLE_BROWSER = {
+    "low": (0.80, 1.00, 0.90),      # 低落：更慢更低更轻
+    "tense": (0.83, 1.02, 0.95),    # 紧张：稳住、别刺激
+    "bright": (0.93, 1.09, 1.00),   # 轻快：稍快、略上扬
+    "default": (0.87, 1.05, 1.00),
+}
+
+# 单句长度上限。Chrome 对单条 utterance 有 ~15 秒的硬掐断，
+# 按中文 ~5 字/秒算，15 秒就 75 字左右——切到 50 字以内才稳。
+_BROWSER_MAX_CHUNK = 50
+
+# 兼容旧参数：现在不再靠 gap 造停顿（见 build_browser_parts 注释），统一留 0。
+_BROWSER_BREAK_MS = {"。": 0, "！": 0, "？": 0, "…": 0, "；": 0, "!": 0, "?": 0, ";": 0}
 
 
-# （write_stream_and_speak 已移除，见上方说明）
+def build_browser_parts(text, max_len=_BROWSER_MAX_CHUNK):
+    """把文本切成一条条 ≤50 字的短句，交给前端一次性排进浏览器队列连读。
+
+    为什么不再"一句一个定时器"：定时器留白是上一版为了造呼吸感加的（420–560ms），
+    实际听感是"每句都卡一下"，很不连贯。浏览器自己的队列是紧挨着往下读的，
+    句间只留标点本身的自然停顿，连贯得多；每句都短，也不会撞上 Chrome 15 秒掐断。
+    """
+    if not text:
+        return []
+    raw = re.findall(r"[^。！？!?…；;\n]+[。！？!?…；;]*", text)
+    chunks = []
+    for seg in raw:
+        seg = seg.strip()
+        if not seg or not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", seg):
+            continue                      # 只剩标点的碎片直接丢掉，别让引擎空转
+        while len(seg) > max_len:
+            # 优先在逗号/顿号处断开，断不了就硬切（硬切也比被浏览器掐断强）
+            cut = max(seg.rfind(ch, 0, max_len) for ch in "，、,;；")
+            cut = cut if cut >= 10 else max_len - 1
+            head, seg = seg[:cut + 1].strip(), seg[cut + 1:].strip()
+            if head:
+                chunks.append(head)
+        if seg:
+            chunks.append(seg)
+
+    # 太碎的片段（<3 字）并回上一句，避免"嗯。""好呀。"这种一两个字单独占一条
+    merged = []
+    for c in chunks:
+        if merged and len(re.sub(r"[^\w\u4e00-\u9fff]", "", c)) < 3:
+            merged[-1] = merged[-1] + c
+        else:
+            merged.append(c)
+    return [{"t": c, "gap": 0} for c in merged]
+
+
+def _voice_style_browser(emotion=""):
+    """情绪 → (rate, pitch, volume)，给浏览器原生引擎用；带极小抖动防"复读机"。"""
+    e = (emotion or "").strip()
+    if e in _TTS_STYLE_LOW:
+        key = "low"
+    elif e in _TTS_STYLE_TENSE:
+        key = "tense"
+    elif e in _TTS_STYLE_BRIGHT:
+        key = "bright"
+    else:
+        key = "default"
+    rate, pitch, vol = _VOICE_STYLE_BROWSER[key]
+    return (round(rate + random.uniform(-0.015, 0.015), 3),
+            round(pitch + random.uniform(-0.01, 0.01), 3),
+            vol)
+
+
+def _speak_browser(text, emotion=""):
+    """用浏览器原生 speechSynthesis 朗读这一条回复：不发任何网络请求，0 后端、0 等待。
+
+    - 零控件：speechSynthesis 不产生任何 DOM 元素，页面上看不到播放器；
+    - 唯一 token 写进脚本内容（streamlit 1.67 的 components.html 没有 key 参数，
+      只能靠"内容每次都不一样"逼 iframe 重载），所以同一句话读第二遍也会照读；
+    - 语速/音调按情绪走，默认 0.9 / 1.1，听起来偏温柔不刺耳。
+    """
+    text = _clean_for_tts(text)
+    if not text:
+        return
+    rate, pitch, vol = _voice_style_browser(emotion)
+    opts = {"rate": rate, "pitch": pitch, "volume": vol,
+            "parts": build_browser_parts(text)}
+    token = "tts-" + uuid.uuid4().hex
+    payload = json.dumps(text, ensure_ascii=False).replace("</", "<\\/")
+    core = json.dumps(_TTS_CORE_JS, ensure_ascii=False).replace("</", "<\\/")
+    html = (
+        '<div style="display:none;"></div>'
+        + _TTS_JS.replace("@@CORE@@", core)
+        .replace("@@TOKEN@@", token)
+        .replace("@@TEXT@@", payload)
+        .replace("@@OPTS@@", json.dumps(opts, ensure_ascii=False))
+    )
+    _components_html_with_key(html, key=token, height=1)
+
+
+def auto_speak(text, emotion=""):
+    """朗读"刚刚流式输出的这一段"回复——纯浏览器原生语音，不走任何后端 TTS。
+
+    为什么把 edge-tts 整个停掉：它得先把整段文字发到微软服务器合成 mp3、再 base64 回传，
+    首音稳定吃 2–5 秒（网络抖的时候更久），演示时就是"文字都读完了，声音才姗姗来迟"。
+    浏览器原生引擎跑在本机进程里，第一次加载音色后基本 100–300ms 内开口。
+
+    - text: 本次 AI 回复的完整文本（唯一朗读来源，绝不遍历历史）
+    - emotion: 用户当前情绪标签；只影响语速/音调/音量，不联网
+    """
+    text = _clean_for_tts(text)
+    if not text:
+        return
+    _speak_browser(text, emotion)
 
 
 def stop_speak():
-    """停止当前语音播报（关闭开关/退出登录/返回主页时调用）：
-    清空 speechSynthesis 队列 + 暂停所有已渲染的 TTS 播放器，防止新旧语音叠加"""
-    import streamlit.components.v1 as components
-    components.html("""
-<div style="display:none;"></div>
-<script>
-(function(){
-    var w = window.parent;
-    try { if (w.speechSynthesis) w.speechSynthesis.cancel(); } catch (e) {}
-    try {
-        var audios = w.document.querySelectorAll("audio");
-        for (var i = 0; i < audios.length; i++) {
-            try { audios[i].pause(); audios[i].currentTime = 0; } catch (e) {}
-        }
-    } catch (e) {}
-})();
-</script>
-""", height=1)
+    """停止播报（关闭开关/退出登录/进验证码）：掐掉当前 audio，并作废在途的朗读请求。"""
+    html = (
+        '<div style="display:none;"></div><script>'
+        "(function(){"
+        "var host = window.parent || window;"
+        "var doc = host.document;"
+        "try { if (host.__catAudio) {"
+        "host.__catAudio.pause(); host.__catAudio.currentTime = 0;"
+        "host.__catAudio.removeAttribute('src'); host.__catAudio.load();"
+        "if (host.__catAudio.parentNode) { host.__catAudio.parentNode.removeChild(host.__catAudio); }"
+        "host.__catAudio = null; } } catch(e){}"
+        "try { var os = doc.querySelectorAll('audio.cat-tts-inline');"
+        "for (var i = 0; i < os.length; i++) {"
+        "try { os[i].pause(); os[i].removeAttribute('src'); os[i].load();"
+        "if (os[i].parentNode) { os[i].parentNode.removeChild(os[i]); } } catch(e){} } } catch(e){}"
+        "try { if (host.__catTTS) { host.__catTTS.stop('stop-" + uuid.uuid4().hex + "'); } } catch(e){}"
+        "try { if (host.speechSynthesis) { host.speechSynthesis.cancel(); host.speechSynthesis.resume(); } } catch(e){}"
+        "})();"
+        "</script>"
+    )
+    _components_html_with_key(html, key=f"stop_{time.time()}", height=1)
 
 
+# ---------- 语音播报模块结束（以下是降级链路：浏览器原生 speechSynthesis，同样不产生任何控件） ----------
 # 验证码在主脚本中生成并发送，存入 session_state，对话框内交互不重新生成
 @st.dialog("📬 验证码短信")
 def captcha_dialog():
@@ -2421,7 +2890,7 @@ with st.sidebar:
 
     # 语音播报开关（AI回复自动朗读，温柔女声陪伴）
     enable_voice = st.toggle("🔊 开启语音播报", value=True, key="enable_voice", help="开启后AI回复自动朗读出来")
-    if not enable_voice:
+    if not st.session_state.get("enable_voice", True):
         stop_speak()   # 关闭开关时立即停止当前朗读
 
     st.markdown("---")
@@ -2761,6 +3230,12 @@ if st.session_state.get("contact_submitted"):
 elif st.session_state.get("crisis_active"):
     # 刚触发高危预警时，在表单上方显示红色警示条（仅本次显示，避免重复刷屏）
     if st.session_state.get("crisis_just_triggered"):
+        # 先朗读安抚，再弹红框：高危这一刻最需要听见有人在，静默是最糟的处理。
+        # 注意必须在 st.error / st.rerun 之前调用——这两步会终止或重置本次渲染，
+        # 组件注入晚了就永远到不了浏览器（这正是之前"拦截时不读"的原因）。
+        comfort_text = CRISIS_REPLY
+        if st.session_state.get("enable_voice", True):
+            auto_speak(comfort_text, "难过")
         st.error("🚨 触发高危预警！已强制中断对话，并通知辅导员。")
         st.error("请立刻拨打 24 小时心理援助热线：400-161-9995")
         st.session_state.crisis_just_triggered = False
@@ -2866,6 +3341,7 @@ if _voice_msg_raw and len(_voice_msg_raw) > 20 and _voice_msg_raw != st.session_
             st.session_state.messages.append({"role": "assistant", "content": CRISIS_REPLY})
             st.session_state.crisis_active = True
             st.session_state.crisis_just_triggered = True
+            st.session_state.contact_submitted = False   # 必须重置：否则二次危机只会显示"已经收到啦"，红框和朗读都不出现
             st.rerun()
 
         # 未命中危机：渲染语音气泡 → 入历史 → AI 流式回复
@@ -2903,9 +3379,9 @@ if _voice_msg_raw and len(_voice_msg_raw) > 20 and _voice_msg_raw != st.session_
                 response = "喵…猫咪的信号好像不太好，稍等一下再试试好吗？🐾"
                 st.markdown(response)
         st.session_state.messages.append({"role": "assistant", "content": response})
-        # 语音播报：开关开启时朗读 AI 回复（语音消息链路）
+        # 语音播报：开关开启时朗读 AI 回复（语音消息链路，带上情绪让语气跟人走）
         if st.session_state.get("enable_voice", True):
-            auto_speak(response)
+            auto_speak(response, _emotion)
 
 # 接收用户输入（快捷按钮与输入框共用此链路：点击按钮 = 以该文案发送消息）
 if prompt := (st.chat_input("跟我说点什么吧...") or st.session_state.pop("_quick_prompt", None)):
@@ -2961,6 +3437,7 @@ if prompt := (st.chat_input("跟我说点什么吧...") or st.session_state.pop(
         st.session_state.messages.append({"role": "assistant", "content": CRISIS_REPLY})
         st.session_state.crisis_active = True  # 标记危机状态，主页面据此显示自愿联系表单
         st.session_state.crisis_just_triggered = True  # 标记刚触发，供表单区显示红色警示条
+        st.session_state.contact_submitted = False  # 同语音链路：重置"已提交"，否则二次危机不弹框也不朗读
         st.rerun()  # 立即重跑：联系表单当场弹出，无需等下一次交互
 
     # 未命中：重置危机状态，恢复正常聊天
@@ -2995,7 +3472,7 @@ if prompt := (st.chat_input("跟我说点什么吧...") or st.session_state.pop(
                 max_tokens=300,  # 提速：限制回复长度，避免长篇大论拖慢首字输出与整体响应
             )
             # 防叠音铁律：绝不在流式生成过程中触发语音，必须等整段生成完毕拿到完整 response，
-            # 再一次性合成朗读（多段 autoplay 音频叠加 = 重音/回音/机械重读的根源）
+            # 再一次性朗读（避免多段语音叠加造成重音/回音）
             response = st.write_stream(stream)
         except Exception:
             response = "喵…猫咪的信号好像不太好，稍等一下再试试好吗？🐾"
@@ -3003,6 +3480,6 @@ if prompt := (st.chat_input("跟我说点什么吧...") or st.session_state.pop(
 
     # 保存助手回复到对话历史
     st.session_state.messages.append({"role": "assistant", "content": response})
-    # 语音播报：开关开启时朗读 AI 回复（完整整段，一次只读一遍）
+    # 语音播报：开关开启时朗读 AI 回复（完整整段，一次只读一遍；带情绪调语气）
     if st.session_state.get("enable_voice", True):
-        auto_speak(response)
+        auto_speak(response, emotion)
