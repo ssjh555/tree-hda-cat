@@ -2,4 +2,6 @@ streamlit
 openai
 edge-tts
 pyttsx3
+captcha
+pillow
 tomli; python_version < "3.11"

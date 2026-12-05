@@ -46,5 +46,53 @@
     "risk_level": "高危",
     "trigger_word": "想死",
     "contact_left": false
+  },
+  {
+    "session_id": "ebdcb51a",
+    "nickname": "匿名用户",
+    "time": "2026-12-02 18:43:44",
+    "risk_level": "高危",
+    "trigger_word": "想死",
+    "contact_left": false
+  },
+  {
+    "session_id": "7c52f29e",
+    "nickname": "匿名用户",
+    "time": "2026-12-02 18:45:32",
+    "risk_level": "高危",
+    "trigger_word": "想死",
+    "contact_left": false
+  },
+  {
+    "session_id": "941e6d05",
+    "nickname": "匿名用户",
+    "time": "2026-12-02 20:40:20",
+    "risk_level": "高危",
+    "trigger_word": "想死",
+    "contact_left": false
+  },
+  {
+    "session_id": "e65a9c0b",
+    "nickname": "匿名用户",
+    "time": "2026-12-02 20:54:27",
+    "risk_level": "高危",
+    "trigger_word": "不想活",
+    "contact_left": false
+  },
+  {
+    "session_id": "dba0df72",
+    "nickname": "匿名用户",
+    "time": "2026-12-02 21:05:07",
+    "risk_level": "高危",
+    "trigger_word": "想死",
+    "contact_left": false
+  },
+  {
+    "session_id": "8bdb48d3",
+    "nickname": "匿名用户",
+    "time": "2026-12-02 21:25:51",
+    "risk_level": "高危",
+    "trigger_word": "想死",
+    "contact_left": false
   }
 ]

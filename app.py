@@ -981,6 +981,24 @@ if "captcha_phone" not in st.session_state:
     st.session_state.captcha_phone = ""        # 验证码发送目标手机号（防改号复用验证码）
 if "captcha_simulated" not in st.session_state:
     st.session_state.captcha_simulated = False # 是否降级模式（密钥未配置时直接显示验证码）
+if "captcha_answer" not in st.session_state:
+    st.session_state.captcha_answer = ""      # 图片验证码正确答案（4位字母+数字）
+if "captcha_img" not in st.session_state:
+    st.session_state.captcha_img = None       # 图片验证码 PNG 字节
+if "captcha_ver" not in st.session_state:
+    st.session_state.captcha_ver = 0          # 图片验证码版本号（驱动输入框 key 变化以清空输入）
+if "captcha_pending_phone" not in st.session_state:
+    st.session_state.captcha_pending_phone = ""   # 图片验证通过后要发送短信的手机号
+if "captcha_dialog_open" not in st.session_state:
+    st.session_state.captcha_dialog_open = False   # 「安全验证」图片验证码弹窗是否打开
+if "open_sms_dialog" not in st.session_state:
+    st.session_state.open_sms_dialog = False      # 是否需要自动弹出短信验证码输入框
+if "last_send_time" not in st.session_state:
+    st.session_state.last_send_time = 0.0         # 上次发送短信的时间戳（60秒冷却用）
+if "captcha_error" not in st.session_state:
+    st.session_state.captcha_error = ""       # 图片验证码错误提示（rerun 后仍需显示）
+if "sms_sent_tip" not in st.session_state:
+    st.session_state.sms_sent_tip = ""        # 短信发送成功后的提示语
 if "is_admin" not in st.session_state:
     st.session_state.is_admin = False     # 管理员登录状态，默认学生端（密码保护）
 if "page_state" not in st.session_state:
@@ -1131,6 +1149,23 @@ def send_sms_code(phone: str, code: str):
         return False, _err_map.get(_result, f"发送失败(错误码{_result})")
     except Exception as e:
         return False, f"短信服务异常：{e}"
+
+
+# ==================== 图片验证码（图形验证码，防机器人恶意刷短信） ====================
+# captcha.image.ImageCaptcha 生成4位字母+数字图片（依赖 captcha + pillow）
+# 答案存 st.session_state.captcha_answer，图片字节存 captcha_img，校验时忽略大小写
+_CAPTCHA_CHARS = "23456789abcdefghjkmnpqrstuvwxyz"   # 去掉 0/o/1/i/l 等易混淆字符
+
+
+def new_image_captcha():
+    """生成一张新的4位图片验证码，写入 session_state（captcha_answer / captcha_img）。
+    同时递增 captcha_ver —— 图片验证码输入框的 key 跟随版本号变化，从而自动清空旧输入。"""
+    from captcha.image import ImageCaptcha
+    code = "".join(random.choices(_CAPTCHA_CHARS, k=4))
+    png = ImageCaptcha(width=180, height=60).generate(code).getvalue()
+    st.session_state.captcha_answer = code    # 正确答案
+    st.session_state.captcha_img = png        # PNG 字节
+    st.session_state.captcha_ver = st.session_state.get("captcha_ver", 0) + 1
 
 
 # ==================== 语音系统（浏览器原生 Web Speech API，免费无需额外服务） ====================
@@ -2353,6 +2388,118 @@ def captcha_dialog():
             st.session_state.captcha_verified = True
             st.rerun()  # 关闭对话框，回到登录页
 
+@st.dialog("🔐 安全验证")
+def image_captcha_dialog():
+    """图片验证码模态弹窗：校验通过后才发送短信验证码（防机器人刷短信）。
+    仅在点击【获取验证码】时被调用，弹窗内交互只刷新弹窗自身。"""
+    if not st.session_state.get("captcha_img"):
+        new_image_captcha()
+    _ver = st.session_state.get("captcha_ver", 0)
+    _phone = st.session_state.get("captcha_pending_phone", "")
+
+    st.markdown(
+        '<p style="color:#8E7CA8;font-size:0.85rem;margin:0 0 0.4rem 0;">'
+        f'即将向尾号 <b>{_phone[-4:] if _phone else "****"}</b> 发送短信验证码，'
+        '请先输入图片上的 4 位字符。</p>',
+        unsafe_allow_html=True,
+    )
+    st.image(st.session_state.captcha_img, width=220)
+    _cap_input = st.text_input(
+        "请输入图片验证码",
+        key=f"dlg_cap_input_{_ver}",
+        placeholder="4位字母/数字，不区分大小写",
+        max_chars=4,
+    )
+    if st.session_state.get("captcha_error"):
+        st.error(st.session_state.captcha_error)
+        st.session_state.captcha_error = ""    # 只提示一次
+
+    _c1, _c2 = st.columns(2)
+    with _c1:
+        _confirm = st.button("✅ 确认发送", key="dlg_cap_confirm", type="primary", use_container_width=True)
+    with _c2:
+        if st.button("取消", key="dlg_cap_cancel", use_container_width=True):
+            st.session_state.captcha_dialog_open = False
+            st.session_state.captcha_img = None
+            st.session_state.captcha_error = ""
+            st.rerun()                          # 关闭弹窗
+
+    if _confirm:
+        _typed = (_cap_input or "").strip().lower()
+        _answer = (st.session_state.get("captcha_answer") or "").lower()
+        if not _typed:
+            st.error("请输入图片上的字符")
+        elif _typed != _answer:
+            # 不匹配：换一张新图 + 提示（弹窗按 captcha_dialog_open 标记自动重新打开）
+            new_image_captcha()
+            st.session_state.captcha_error = "验证码错误，请重试"
+            st.rerun()
+        else:
+            _code = "".join(random.choices("0123456789", k=6))   # 6位随机数字短信验证码
+            _ok, _msg = send_sms_code(_phone, _code)
+            if _ok:
+                st.session_state.captcha_ans = _code
+                st.session_state.captcha_phone = _phone
+                st.session_state.captcha_verified = False
+                st.session_state.captcha_simulated = (_msg == "模拟发送")
+                st.session_state.captcha_img = None            # 图片一次性作废
+                st.session_state.captcha_error = ""
+                st.session_state.captcha_dialog_open = False   # 关闭「安全验证」弹窗
+                st.session_state.last_send_time = time.time()   # 记录发送时间 → 启动 60 秒冷却
+                st.session_state.sms_sent_tip = f"短信发送成功（演示验证码：{_code}）"
+                st.session_state.open_sms_dialog = True        # 关闭弹窗后自动弹短信输入框
+                st.rerun()                                     # 关闭弹窗，回主页面
+            else:
+                st.error(f"短信发送失败：{_msg}")
+
+
+# ==================== 登录页【获取验证码】按钮区（含 60 秒冷却倒计时）====================
+SMS_COOLDOWN_SECONDS = 60   # 两次发送短信的最短间隔（秒）
+
+
+def _render_get_captcha_button():
+    """渲染【获取验证码】按钮：冷却期内禁用并显示倒计时，冷却结束后恢复可点击。
+    状态全部取自 st.session_state，避免页面重绘导致状态丢失或死循环。"""
+    _remain = SMS_COOLDOWN_SECONDS - int(time.time() - st.session_state.get("last_send_time", 0.0))
+    if _remain > 0:
+        # 冷却中：禁用按钮 + 倒计时文案（每秒钟由 run_every fragment 刷新一次）
+        st.button(
+            f"⏳ 请等待 {_remain} 秒后重试",
+            key="get_captcha_btn",
+            use_container_width=True,
+            disabled=True,
+        )
+        return
+
+    # 冷却结束：恢复正常的【获取验证码】
+    if st.button("📬 获取验证码", key="get_captcha_btn", use_container_width=True):
+        _phone = (st.session_state.get("login_phone") or "").strip()
+        if not (_phone.isdigit() and len(_phone) == 11):
+            st.error("请先输入正确的11位手机号哦")
+            return
+        # 手机号合法 → 只准备图片验证码并打开「安全验证」弹窗，短信一条不发
+        st.session_state.captcha_pending_phone = _phone
+        st.session_state.captcha_error = ""
+        st.session_state.sms_sent_tip = ""
+        st.session_state.captcha_img = None
+        new_image_captcha()
+        st.session_state.captcha_dialog_open = True
+        st.rerun()
+
+
+@st.fragment
+def _get_captcha_area():
+    """冷却结束后的按钮区域（不自动刷新）"""
+    _render_get_captcha_button()
+
+
+@st.fragment(run_every="1s")
+def _get_captcha_area_cooling():
+    """冷却期内的按钮区域：每秒自动刷新一次，实现秒级倒计时
+    （只刷新这一小块 fragment，不会重跑整个页面，因此不会死循环）"""
+    _render_get_captcha_button()
+
+
 # ==================== 登录页：手机号 + 短信宝验证码无痕登录 ====================
 if not st.session_state.logged_in:
     # 返回主页面时停止语音播报（防止退出登录后语音仍在朗读）
@@ -2533,22 +2680,27 @@ if not st.session_state.logged_in:
                     unsafe_allow_html=True,
                 )
                 login_phone = st.text_input("📱 请输入手机号", key="login_phone", placeholder="11位手机号", max_chars=11)
-                # 获取验证码：校验手机号 → 生成6位随机数字 → 通过短信宝发送 → 弹出对话框输入
-                if st.button("📬 获取验证码", key="get_captcha_btn", use_container_width=True):
-                    _phone = login_phone.strip()
-                    if not (_phone.isdigit() and len(_phone) == 11):
-                        st.error("请先输入正确的11位手机号哦")
-                    else:
-                        _code = "".join(random.choices("0123456789", k=6))   # 6位随机数字验证码
-                        _ok, _msg = send_sms_code(_phone, _code)
-                        if _ok:
-                            st.session_state.captcha_ans = _code
-                            st.session_state.captcha_phone = _phone
-                            st.session_state.captcha_verified = False
-                            st.session_state.captcha_simulated = (_msg == "模拟发送")
-                            captcha_dialog()
-                        else:
-                            st.error(f"验证码发送失败：{_msg}")
+
+                # ===== 点击【获取验证码】：先校验手机号，再弹出图片验证码模态框（带 60 秒冷却）=====
+                _remain_now = SMS_COOLDOWN_SECONDS - int(time.time() - st.session_state.get("last_send_time", 0.0))
+                if _remain_now > 0:
+                    _get_captcha_area_cooling()     # 冷却中：每秒刷新的倒计时禁用按钮
+                else:
+                    _get_captcha_area()             # 冷却结束：普通按钮
+
+                # 弹窗打开状态下渲染「安全验证」模态框（交互只刷新弹窗自身）
+                if st.session_state.get("captcha_dialog_open"):
+                    image_captcha_dialog()
+
+                # 短信发送成功提示（弹窗关闭后在主页面展示，含演示验证码）
+                if st.session_state.get("sms_sent_tip"):
+                    st.success(f"📬 {st.session_state.sms_sent_tip}")
+
+                # 图片验证通过后，自动打开「输入短信验证码」弹窗
+                if st.session_state.get("open_sms_dialog"):
+                    st.session_state.open_sms_dialog = False
+                    captcha_dialog()
+
                 # 验证状态提示：通过后显示绿色标记，未通过显示灰色引导
                 if st.session_state.captcha_verified:
                     st.markdown(
@@ -2859,6 +3011,14 @@ with st.container(key="corner_user_box"):
             st.session_state.captcha_verified = False
             st.session_state.captcha_phone = ""
             st.session_state.captcha_simulated = False
+            st.session_state.captcha_answer = ""      # 清空图片验证码答案
+            st.session_state.captcha_img = None       # 清空图片验证码图片
+            st.session_state.captcha_error = ""
+            st.session_state.captcha_pending_phone = ""
+            st.session_state.captcha_dialog_open = False
+            st.session_state.open_sms_dialog = False
+            st.session_state.last_send_time = 0.0     # 退出登录 → 冷却计时清零
+            st.session_state.sms_sent_tip = ""
             st.session_state.page_state = "login"
             st.session_state.test_q_idx = None
             st.session_state.test_answered = False
